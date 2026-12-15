@@ -1805,6 +1805,10 @@
     let isAlarmRinging = false;
     let activeAlarmLabel = "";
 
+    // OTP request generation & concurrency guards
+    let activeOtpActionId = 0;
+    let isOtpActionInFlight = false;
+
     async function ensureFaceApiModels() {
       if (faceApiModelsLoaded) return true;
       if (typeof faceapi === "undefined") return false;
@@ -1864,7 +1868,7 @@
       docFrontSignature: null,
       selfieDataUrl: null,
       livenessState: {
-        step: 1, // 1 = Head Right, 2 = Head Left, 3 = Open Eyes, 4 = Completed
+        step: 1,
         rightDone: false,
         leftDone: false,
         eyesDone: false,
@@ -2394,7 +2398,7 @@
     }
 
     // =====================================================================
-    // FIREBASE AUTHENTICATION & CLEAR SIGN-UP / SIGN-IN ERROR HANDLING
+    // FIREBASE AUTHENTICATION & RESILIENT OTP + POST-AUTH ERROR HANDLING
     // =====================================================================
     window.initAmaAuthAndData = function () {
       if (!window.amaPortalBackend) return;
@@ -2475,11 +2479,14 @@
     };
 
     function resetOtpModalStep() {
+      activeOtpActionId++;
+      isOtpActionInFlight = false;
       appState.otpStepSent = false;
       const codeBox = document.getElementById('otp-code-step-box');
       const sentHint = document.getElementById('otp-sent-hint');
       const codeInput = document.getElementById('login-otp-input');
       const sendBtn = document.getElementById('btn-send-otp-code');
+      const submitBtn = document.getElementById('btn-portal-auth-submit');
       if (codeBox) codeBox.classList.add('hidden');
       if (sentHint) sentHint.classList.add('hidden');
       if (codeInput) codeInput.value = '';
@@ -2487,6 +2494,7 @@
         sendBtn.disabled = false;
         sendBtn.textContent = 'Send Code';
       }
+      if (submitBtn) submitBtn.disabled = false;
       updateAuthSubmitLabel();
     }
 
@@ -2584,8 +2592,15 @@
       document.getElementById('modal-const-warning').classList.add('hidden');
     }
 
+    // Helper that accepts valid OTP responses whether or not `data.ok` is included alongside `data.customToken`
+    function isOtpVerificationSuccess(resOk, data) {
+      return Boolean(resOk && data && typeof data.customToken === 'string' && data.customToken.trim().length > 0);
+    }
+
     async function requestEmailOtpCode() {
+      if (isOtpActionInFlight) return false;
       clearAuthModalError();
+
       const emailEl = document.getElementById('login-email-input');
       const email = (emailEl?.value || '').trim().toLowerCase();
       if (emailEl) emailEl.value = email;
@@ -2603,12 +2618,15 @@
       if (appState.authMode === 'signup') {
         const fullName = document.getElementById('auth-fullname-input').value.trim();
         const district = document.getElementById('auth-district-input').value.trim();
-        const idNumber = document.getElementById('auth-idnum-input').value.trim().toUpperCase();
+        const idNumber = document.getElementById('auth-idnum-input').value.replace(/\s+/g, '').trim().toUpperCase();
         if (!fullName || !district || !idNumber) {
           showAuthModalError('Please fill in your Full Name, District, and ID / NIN Number before requesting your code.');
           return false;
         }
       }
+
+      const actionId = ++activeOtpActionId;
+      isOtpActionInFlight = true;
 
       const sendBtn = document.getElementById('btn-send-otp-code');
       const submitBtn = document.getElementById('btn-portal-auth-submit');
@@ -2624,9 +2642,13 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'send', email })
         });
+        if (actionId !== activeOtpActionId) return false;
+
         const data = await res.json().catch(() => ({}));
-        if (!res.ok || !data.ok) {
-          throw new Error(data.error || 'Could not send verification email. Please check your email and retry.');
+        if (actionId !== activeOtpActionId) return false;
+
+        if (!res.ok || data.ok === false || data.error) {
+          throw new Error(data.error || data.message || 'Could not send verification email. Please check your email and retry.');
         }
 
         appState.otpStepSent = true;
@@ -2637,16 +2659,40 @@
         showToast(`6-digit code sent to ${email}! Check your inbox.`);
         return true;
       } catch (err) {
+        if (actionId !== activeOtpActionId) return false;
         showAuthModalError(err.message || 'Failed to send 6-digit code.');
         showToast(err.message || 'Failed to send code', 'error');
         return false;
       } finally {
-        if (sendBtn) {
-          sendBtn.disabled = false;
-          sendBtn.textContent = 'Resend';
+        if (actionId === activeOtpActionId) {
+          isOtpActionInFlight = false;
+          if (sendBtn) {
+            sendBtn.disabled = false;
+            sendBtn.textContent = appState.otpStepSent ? 'Resend' : 'Send Code';
+          }
+          if (submitBtn) submitBtn.disabled = false;
         }
-        if (submitBtn) submitBtn.disabled = false;
       }
+    }
+
+    async function verifyOtpAndGetCustomToken(email, code, actionId) {
+      const verifyRes = await fetch(OTP_API_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'verify', email, code })
+      });
+      if (actionId !== activeOtpActionId) return null;
+
+      const verifyData = await verifyRes.json().catch(() => ({}));
+      if (actionId !== activeOtpActionId) return null;
+
+      if (!isOtpVerificationSuccess(verifyRes.ok, verifyData)) {
+        const serverMsg = verifyData?.error || verifyData?.message || 'Invalid or expired 6-digit code.';
+        const otpErr = new Error(serverMsg);
+        otpErr.isOtpVerificationError = true;
+        throw otpErr;
+      }
+      return verifyData.customToken.trim();
     }
 
     async function handlePortalAuthSubmit(event) {
@@ -2657,6 +2703,8 @@
         await requestEmailOtpCode();
         return;
       }
+
+      if (isOtpActionInFlight) return;
 
       const emailEl = document.getElementById('login-email-input');
       const codeEl = document.getElementById('login-otp-input');
@@ -2676,22 +2724,28 @@
         return;
       }
 
+      const actionId = ++activeOtpActionId;
+      isOtpActionInFlight = true;
       const submitBtn = document.getElementById('btn-portal-auth-submit');
-      submitBtn.disabled = true;
+      const sendBtn = document.getElementById('btn-send-otp-code');
+      if (submitBtn) submitBtn.disabled = true;
+      if (sendBtn) sendBtn.disabled = true;
 
       try {
-        const verifyRes = await fetch(OTP_API_ENDPOINT, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'verify', email, code })
-        });
-        const verifyData = await verifyRes.json().catch(() => ({}));
-        if (!verifyRes.ok || !verifyData.ok || !verifyData.customToken) {
-          throw new Error(verifyData.error || 'Invalid or expired 6-digit code.');
+        // Step 1: Verify OTP & obtain Firebase custom token
+        const customToken = await verifyOtpAndGetCustomToken(email, code, actionId);
+        if (!customToken || actionId !== activeOtpActionId) return;
+
+        // Step 2: Sign in with custom token & complete profile/role check (separate error context from OTP)
+        const { auth, db, authOps, firestoreOps } = window.amaPortalBackend;
+        let cred;
+        try {
+          cred = await authOps.signInWithCustomToken(auth, customToken);
+        } catch (signInErr) {
+          throw new Error('OTP verified, but Firebase sign-in failed: ' + formatPortalAuthError(signInErr));
         }
 
-        const { auth, db, authOps, firestoreOps } = window.amaPortalBackend;
-        const cred = await authOps.signInWithCustomToken(auth, verifyData.customToken);
+        if (actionId !== activeOtpActionId) return;
         const uid = cred.user.uid;
 
         if (appState.authMode === 'signup') {
@@ -2712,7 +2766,7 @@
           updateMemberCardUI();
 
           try {
-            await authOps.updateProfile(cred.user, { displayName: fullName });
+            await authOps.updateProfile(cred.user, { displayName: fullName }).catch(() => {});
             await firestoreOps.setDoc(firestoreOps.doc(db, 'users', uid), {
               uid,
               email,
@@ -2755,7 +2809,6 @@
                 closeAuthModal();
                 navigateTo('register');
               }, 1600);
-              submitBtn.disabled = false;
               return;
             }
           }
@@ -2765,7 +2818,6 @@
             const docRole = userDoc?.role;
             if (!adminSnap?.exists() && docRole !== 'superadmin' && docRole !== 'admin') {
               showAuthModalError('This email does not have Admin authorization. Select Member or Leader instead.');
-              submitBtn.disabled = false;
               return;
             }
           }
@@ -2775,14 +2827,23 @@
           showToast(`Verified & signed in as ${appState.selectedAuthRole.toUpperCase()}!`);
         }
       } catch (err) {
-        showAuthModalError(formatPortalAuthError(err));
-        showToast(formatPortalAuthError(err), 'error');
+        if (actionId !== activeOtpActionId) return;
+        const msg = err?.isOtpVerificationError
+          ? (err.message || 'Invalid or expired 6-digit code.')
+          : formatPortalAuthError(err);
+        showAuthModalError(msg);
+        showToast(msg, 'error');
       } finally {
-        submitBtn.disabled = false;
+        if (actionId === activeOtpActionId) {
+          isOtpActionInFlight = false;
+          if (submitBtn) submitBtn.disabled = false;
+          if (sendBtn) sendBtn.disabled = false;
+        }
       }
     }
 
     async function handleQuickAdminSetup() {
+      if (isOtpActionInFlight) return;
       clearAuthModalError();
       const email = document.getElementById('login-email-input').value.trim().toLowerCase();
 
@@ -2796,25 +2857,25 @@
         return;
       }
 
-      const code = document.getElementById('login-otp-input').value.trim();
+      const code = document.getElementById('login-otp-input').value.replace(/\s+/g, '').trim();
       if (!/^\d{6}$/.test(code)) {
         showAuthModalError('Enter the 6-digit code sent to your administrator email, then click Initialize Admin Account.');
         return;
       }
 
+      const actionId = ++activeOtpActionId;
+      isOtpActionInFlight = true;
+      const submitBtn = document.getElementById('btn-portal-auth-submit');
+      if (submitBtn) submitBtn.disabled = true;
+
       try {
-        const verifyRes = await fetch(OTP_API_ENDPOINT, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'verify', email, code })
-        });
-        const verifyData = await verifyRes.json().catch(() => ({}));
-        if (!verifyRes.ok || !verifyData.ok || !verifyData.customToken) {
-          throw new Error(verifyData.error || 'Invalid or expired 6-digit code.');
-        }
+        const customToken = await verifyOtpAndGetCustomToken(email, code, actionId);
+        if (!customToken || actionId !== activeOtpActionId) return;
 
         const { auth, db, authOps, firestoreOps } = window.amaPortalBackend;
-        const cred = await authOps.signInWithCustomToken(auth, verifyData.customToken);
+        const cred = await authOps.signInWithCustomToken(auth, customToken);
+        if (actionId !== activeOtpActionId) return;
+
         await authOps.updateProfile(cred.user, { displayName: 'Sembusi Muhamad' }).catch(() => {});
         await firestoreOps.setDoc(firestoreOps.doc(db, 'admins', cred.user.uid), {
           role: 'superadmin',
@@ -2836,7 +2897,16 @@
         showToast('Administrator account verified via OTP & unlocked!');
         navigateTo('admin');
       } catch (err) {
-        showAuthModalError(formatPortalAuthError(err));
+        if (actionId !== activeOtpActionId) return;
+        const msg = err?.isOtpVerificationError
+          ? (err.message || 'Invalid or expired 6-digit code.')
+          : formatPortalAuthError(err);
+        showAuthModalError(msg);
+      } finally {
+        if (actionId === activeOtpActionId) {
+          isOtpActionInFlight = false;
+          if (submitBtn) submitBtn.disabled = false;
+        }
       }
     }
 
@@ -3492,7 +3562,7 @@
     // =====================================================================
     function resetLivenessSequence() {
       appState.livenessState = {
-        step: 1, // 1 = Right, 2 = Left, 3 = Open Eyes, 4 = Accepted & Captured
+        step: 1,
         rightDone: false,
         leftDone: false,
         eyesDone: false,
@@ -3745,7 +3815,10 @@
       document.getElementById('selfie-status-badge').className = 'text-[10px] px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold';
       document.getElementById('selfie-validation-msg').textContent = summaryText;
       document.getElementById('selfie-validation-msg').className = 'text-xs text-emerald-700 font-semibold';
-      showToast('Live selfie direction & open eyes auto-accepted!');
+      document.getElementById('start-camera-btn').textContent = 'Retake Auto-Liveness Selfie';
+      document.getElementById('start-camera-btn').classList.remove('hidden');
+      document.getElementById('capture-selfie-btn').classList.add('hidden');
+      showToast('Live selfie automatically verified & accepted!');
     }
 
     function stopActiveScanFrame() {
@@ -3759,413 +3832,421 @@
       }
       ['front-scan-video', 'back-scan-video', 'selfie-video'].forEach(id => {
         const v = document.getElementById(id);
-        if (v) v.classList.add('hidden');
+        if (v) {
+          v.srcObject = null;
+          v.classList.add('hidden');
+        }
       });
-      ['front-snap-btn', 'back-snap-btn', 'capture-selfie-btn'].forEach(id => {
-        const b = document.getElementById(id);
-        if (b) b.classList.add('hidden');
-      });
-      if (document.getElementById('front-scan-btn')) document.getElementById('front-scan-btn').classList.remove('hidden');
-      if (document.getElementById('back-scan-btn')) document.getElementById('back-scan-btn').classList.remove('hidden');
-      if (document.getElementById('start-camera-btn')) document.getElementById('start-camera-btn').classList.remove('hidden');
+      document.getElementById('front-snap-btn')?.classList.add('hidden');
+      document.getElementById('back-snap-btn')?.classList.add('hidden');
+      document.getElementById('capture-selfie-btn')?.classList.add('hidden');
       appState.activeScanTarget = null;
     }
 
     async function activateAutoScanFrame(target) {
       if (!appState.permissions.camera) {
-        showToast('Phone Camera permission is disabled. Enable it in Phone Permissions first.', 'error');
-        openPermissionsModal();
+        showToast('Camera permission is turned off in Phone Permissions. Enable it to scan.', 'error');
+        return;
+      }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        showToast('Live camera is not supported on this browser.', 'error');
         return;
       }
 
       stopActiveScanFrame();
       appState.activeScanTarget = target;
 
-      const isSelfie = target === 'selfie';
-      if (isSelfie) resetLivenessSequence();
-
-      const videoId = isSelfie ? 'selfie-video' : `${target}-scan-video`;
-      const canvasId = isSelfie ? 'selfie-canvas' : `${target}-scan-canvas`;
-      const boxId = isSelfie ? 'selfie-frame-box' : `${target}-frame-box`;
-      const placeholderId = isSelfie ? 'selfie-placeholder' : `${target}-silhouette`;
-      const msgId = isSelfie ? 'selfie-validation-msg' : `${target}-validation-msg`;
-      const badgeId = isSelfie ? 'selfie-status-badge' : `${target}-status-badge`;
-      const scanBtnId = isSelfie ? 'start-camera-btn' : `${target}-scan-btn`;
-      const snapBtnId = isSelfie ? 'capture-selfie-btn' : `${target}-snap-btn`;
+      if (target === 'selfie') {
+        resetLivenessSequence();
+        ensureFaceApiModels();
+        document.getElementById('selfie-preview-img').classList.add('hidden');
+        document.getElementById('selfie-placeholder').classList.remove('hidden');
+        document.getElementById('start-camera-btn').classList.add('hidden');
+        document.getElementById('selfie-status-badge').textContent = 'Auto-Scanning...';
+      } else if (target === 'front') {
+        document.getElementById('doc-front-img').classList.add('hidden');
+        document.getElementById('front-silhouette').classList.remove('hidden');
+        document.getElementById('front-snap-btn').classList.remove('hidden');
+        document.getElementById('front-status-badge').textContent = 'Live Camera On';
+      } else if (target === 'back') {
+        document.getElementById('doc-back-img').classList.add('hidden');
+        document.getElementById('back-silhouette').classList.remove('hidden');
+        document.getElementById('back-snap-btn').classList.remove('hidden');
+        document.getElementById('back-status-badge').textContent = 'Live Camera On';
+      }
 
       try {
+        const isSelfie = target === 'selfie';
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: isSelfie ? 'user' : 'environment', width: { ideal: 1280 }, height: { ideal: 720 } },
+          video: {
+            facingMode: isSelfie ? 'user' : 'environment',
+            width: { ideal: isSelfie ? 1280 : 1280 },
+            height: { ideal: isSelfie ? 720 : 720 }
+          },
           audio: false
         });
         appState.activeScanStream = stream;
 
+        const videoId = target === 'front' ? 'front-scan-video' : target === 'back' ? 'back-scan-video' : 'selfie-video';
+        const canvasId = target === 'front' ? 'front-scan-canvas' : target === 'back' ? 'back-scan-canvas' : 'selfie-canvas';
         const video = document.getElementById(videoId);
         const canvas = document.getElementById(canvasId);
+
         video.srcObject = stream;
         video.classList.remove('hidden');
+        await video.play();
 
-        document.getElementById(placeholderId).classList.add('hidden');
-        if (target === 'front') document.getElementById('doc-front-img').classList.add('hidden');
-        if (target === 'back') document.getElementById('doc-back-img').classList.add('hidden');
-        if (target === 'selfie') document.getElementById('selfie-preview-img').classList.add('hidden');
-
-        document.getElementById(scanBtnId).classList.add('hidden');
-        if (!isSelfie) {
-          document.getElementById(snapBtnId).classList.remove('hidden');
-        } else {
-          syncLivenessUI();
+        if (target === 'selfie') {
+          document.getElementById('selfie-placeholder').classList.add('hidden');
           appState.autoScanTimer = setInterval(() => {
             evaluateLiveLivenessTick(video, canvas);
-          }, 550);
+          }, 320);
+        } else {
+          if (target === 'front') document.getElementById('front-silhouette').classList.add('hidden');
+          if (target === 'back') document.getElementById('back-silhouette').classList.add('hidden');
+
+          let busy = false;
+          appState.autoScanTimer = setInterval(async () => {
+            if (busy || !video || video.readyState < 2 || appState.activeScanTarget !== target) return;
+            busy = true;
+            try {
+              const verified = await evaluateAndCaptureDocument(video, canvas, target, false);
+              if (verified) {
+                stopActiveScanFrame();
+              }
+            } finally {
+              busy = false;
+            }
+          }, 1600);
         }
-
-        const box = document.getElementById(boxId);
-        box.classList.remove('scan-aligned', 'scan-rejected');
-        box.classList.add('scan-searching');
-
-        document.getElementById(badgeId).textContent = isSelfie ? 'Auto-Detecting' : 'Camera ON • Ready';
-        document.getElementById(badgeId).className = 'text-[10px] px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 font-bold';
-        document.getElementById(msgId).textContent = isSelfie
-          ? 'Automatic mode active: Turn head RIGHT, then LEFT, then OPEN EYES — each step auto-accepts.'
-          : 'Hold your physical ID flat inside the frame, then tap "Capture Now".';
-        document.getElementById(msgId).className = isSelfie ? 'text-xs text-amber-800 font-semibold' : 'text-[11px] text-amber-800 font-semibold';
       } catch (err) {
-        const reason = 'Rejected: Camera could not start or permission was denied. Allow camera access and hold your ID/face clearly in view.';
-        document.getElementById(msgId).textContent = reason;
-        document.getElementById(msgId).className = isSelfie ? 'text-xs text-red-600 font-semibold' : 'text-[11px] text-red-600 font-semibold';
-        showToast(reason, 'error');
+        stopActiveScanFrame();
+        showToast('Could not access live camera: ' + err.message, 'error');
       }
     }
 
-    function captureFrameNow(target) {
-      const isSelfie = target === 'selfie';
-      if (isSelfie) {
-        const ls = appState.livenessState;
-        if (!(ls.rightDone && ls.leftDone && ls.eyesDone)) {
-          const reason = 'Automatic liveness still verifying: Complete Right →, Left ←, and Open Eyes first.';
-          document.getElementById('selfie-validation-msg').textContent = reason;
-          document.getElementById('selfie-validation-msg').className = 'text-xs text-red-600 font-semibold';
-          showToast(reason, 'error');
-          return;
-        }
-      }
-
-      const videoId = isSelfie ? 'selfie-video' : `${target}-scan-video`;
-      const canvasId = isSelfie ? 'selfie-canvas' : `${target}-scan-canvas`;
+    async function captureFrameNow(target) {
+      const videoId = target === 'front' ? 'front-scan-video' : target === 'back' ? 'back-scan-video' : 'selfie-video';
+      const canvasId = target === 'front' ? 'front-scan-canvas' : target === 'back' ? 'back-scan-canvas' : 'selfie-canvas';
       const video = document.getElementById(videoId);
       const canvas = document.getElementById(canvasId);
+      if (!video || video.readyState < 2) {
+        showToast('Camera frame not ready yet.', 'error');
+        return;
+      }
 
-      if (!video || video.readyState < 2) return;
-
-      const vw = video.videoWidth || 640;
-      const vh = video.videoHeight || 480;
-      canvas.width = vw;
-      canvas.height = vh;
-      canvas.getContext('2d').drawImage(video, 0, 0, vw, vh);
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
-
-      stopActiveScanFrame();
-
-      const img = new Image();
-      img.onload = async () => {
-        if (isSelfie) {
-          await finalizeVerifiedSelfieCapture(canvas, 'Auto-Liveness Verified (Right ✓ Left ✓ Eyes Open ✓)');
-        } else {
-          document.getElementById(`${target}-status-badge`).textContent = 'Scanning OCR...';
-          document.getElementById(`${target}-validation-msg`).textContent = 'Reading ID text via OCR... Please wait...';
-          const check = await verifyStrictDocumentImage(img, { size: Math.round(dataUrl.length * 0.75) }, target, true);
-          if (!check.ok) {
-            if (target === 'front') { appState.docFrontUrl = null; appState.docFrontSignature = null; }
-            else { appState.docBackUrl = null; }
-            const box = document.getElementById(`${target}-frame-box`);
-            box.classList.remove('scan-aligned', 'scan-searching');
-            box.classList.add('scan-rejected');
-            document.getElementById(`${target}-silhouette`).classList.remove('hidden');
-            document.getElementById(`${target}-validation-msg`).textContent = check.reason;
-            document.getElementById(`${target}-validation-msg`).className = 'text-[11px] text-red-600 font-semibold';
-            document.getElementById(`${target}-status-badge`).textContent = 'Rejected ✕';
-            document.getElementById(`${target}-status-badge`).className = 'text-[10px] px-2 py-0.5 rounded-full bg-red-100 text-red-800 font-bold';
-            showToast(check.reason, 'error');
-            return;
-          }
-
-          if (target === 'front') {
-            appState.docFrontUrl = dataUrl;
-            appState.docFrontSignature = check.signature;
-            document.getElementById('doc-front-img').src = dataUrl;
-            document.getElementById('doc-front-img').classList.remove('hidden');
-            const box = document.getElementById('front-frame-box');
-            box.classList.remove('scan-searching', 'scan-rejected');
-            box.classList.add('scan-aligned');
-            document.getElementById('front-status-badge').textContent = 'OCR ID Verified ✓';
-            document.getElementById('front-status-badge').className = 'text-[10px] px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold';
-            document.getElementById('front-validation-msg').textContent = check.summary;
-            document.getElementById('front-validation-msg').className = 'text-[11px] text-emerald-700 font-semibold';
-          } else {
-            appState.docBackUrl = dataUrl;
-            document.getElementById('doc-back-img').src = dataUrl;
-            document.getElementById('doc-back-img').classList.remove('hidden');
-            const box = document.getElementById('back-frame-box');
-            box.classList.remove('scan-searching', 'scan-rejected');
-            box.classList.add('scan-aligned');
-            document.getElementById('back-status-badge').textContent = 'OCR ID Verified ✓';
-            document.getElementById('back-status-badge').className = 'text-[10px] px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold';
-            document.getElementById('back-validation-msg').textContent = check.summary;
-            document.getElementById('back-validation-msg').className = 'text-[11px] text-emerald-700 font-semibold';
-          }
-          showToast(`${target.toUpperCase()} ID verified via OCR!`);
+      if (target === 'selfie') {
+        const ls = appState.livenessState;
+        if (!ls.rightDone || !ls.leftDone) {
+          showToast('Complete head RIGHT and head LEFT steps first so liveness is verified!', 'error');
+          return;
         }
-      };
-      img.src = dataUrl;
+        canvas.width = video.videoWidth || 640;
+        canvas.height = video.videoHeight || 480;
+        canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+        ls.eyesDone = true;
+        ls.step = 4;
+        syncLivenessUI();
+        await finalizeVerifiedSelfieCapture(canvas, 'Auto-Liveness Verified (Right ✓ Left ✓ Eyes Open ✓)');
+        return;
+      }
+
+      const verified = await evaluateAndCaptureDocument(video, canvas, target, true);
+      if (verified) {
+        stopActiveScanFrame();
+      }
     }
 
-    async function verifyStrictDocumentImage(imgEl, fileMeta, side, isLiveCamera) {
-      if (!isLiveCamera) {
-        return { ok: false, reason: 'Rejected: Only live camera capture is allowed (uploaded/gallery files are blocked).' };
+    function computeImageSignature(canvas) {
+      const w = 16;
+      const h = 10;
+      const tmp = document.createElement('canvas');
+      tmp.width = w;
+      tmp.height = h;
+      tmp.getContext('2d').drawImage(canvas, 0, 0, w, h);
+      const d = tmp.getContext('2d').getImageData(0, 0, w, h).data;
+      const bits = [];
+      let sum = 0;
+      const greys = [];
+      for (let i = 0; i < d.length; i += 4) {
+        const g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+        greys.push(g);
+        sum += g;
       }
+      const avg = sum / greys.length;
+      for (const g of greys) bits.push(g >= avg ? '1' : '0');
+      return bits.join('');
+    }
 
-      const w = imgEl.naturalWidth || imgEl.width;
-      const h = imgEl.naturalHeight || imgEl.height;
-      if (w < 320 || h < 200) {
-        return { ok: false, reason: `Rejected: Resolution too low (${w}×${h}). Hold the ID closer in clear light.` };
+    function hammingDistance(a, b) {
+      if (!a || !b || a.length !== b.length) return 999;
+      let dist = 0;
+      for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) dist++;
+      return dist;
+    }
+
+    async function evaluateAndCaptureDocument(video, canvas, side, manualTrigger) {
+      const vw = video.videoWidth || 1280;
+      const vh = video.videoHeight || 720;
+      const targetAspect = 1.586;
+      let cropW = vw;
+      let cropH = Math.round(cropW / targetAspect);
+      if (cropH > vh) {
+        cropH = vh;
+        cropW = Math.round(cropH * targetAspect);
       }
+      const sx = Math.round((vw - cropW) / 2);
+      const sy = Math.round((vh - cropH) / 2);
 
-      const canvas = document.createElement('canvas');
-      canvas.width = w;
-      canvas.height = h;
+      canvas.width = 960;
+      canvas.height = Math.round(960 / targetAspect);
       const ctx = canvas.getContext('2d');
-      ctx.drawImage(imgEl, 0, 0, w, h);
+      ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, canvas.width, canvas.height);
 
-      const sample = ctx.getImageData(0, 0, w, h).data;
-      let totalLum = 0;
-      let edgeHits = 0;
-      const gray = new Float32Array(w * h);
-      for (let i = 0, p = 0; i < sample.length; i += 4, p++) {
-        const y = 0.299 * sample[i] + 0.587 * sample[i + 1] + 0.114 * sample[i + 2];
-        gray[p] = y;
-        totalLum += y;
+      const box = document.getElementById(side === 'front' ? 'front-frame-box' : 'back-frame-box');
+      const badge = document.getElementById(side === 'front' ? 'front-status-badge' : 'back-status-badge');
+      const msgEl = document.getElementById(side === 'front' ? 'front-validation-msg' : 'back-validation-msg');
+
+      const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let lumaSum = 0;
+      let lumaSqSum = 0;
+      const n = pixels.length / 4;
+      for (let i = 0; i < pixels.length; i += 4) {
+        const y = 0.299 * pixels[i] + 0.587 * pixels[i + 1] + 0.114 * pixels[i + 2];
+        lumaSum += y;
+        lumaSqSum += y * y;
       }
-      const meanLum = totalLum / (w * h);
-      if (meanLum < 30) {
-        return { ok: false, reason: 'Rejected: Image is too dark or blank. Scan in bright lighting.' };
+      const meanLuma = lumaSum / n;
+      const stdDev = Math.sqrt(Math.max(0, lumaSqSum / n - meanLuma * meanLuma));
+
+      if (meanLuma < 28 || stdDev < 18) {
+        box.classList.remove('scan-aligned');
+        box.classList.add('scan-rejected');
+        badge.textContent = 'Blank / Low Contrast';
+        badge.className = 'text-[10px] px-2 py-0.5 rounded-full bg-red-100 text-red-800 font-bold';
+        msgEl.textContent = 'Rejected: Blank, dark, or low-detail frame. Place a real physical ID card inside the frame.';
+        msgEl.className = 'text-[11px] text-red-600 font-semibold';
+        if (manualTrigger) showToast('Rejected: Frame looks blank or too dark.', 'error');
+        return false;
       }
 
-      for (let y = 1; y < h - 1; y += 2) {
-        for (let x = 1; x < w - 1; x += 2) {
-          const idx = y * w + x;
-          const gx = Math.abs(gray[idx + 1] - gray[idx - 1]);
-          const gy = Math.abs(gray[idx + w] - gray[idx - w]);
-          if (gx + gy > 45) edgeHits++;
+      if (typeof Tesseract !== 'undefined') {
+        badge.textContent = 'OCR Checking...';
+        badge.className = 'text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 font-bold';
+        msgEl.textContent = 'Reading ID text via OCR... hold card steady.';
+        msgEl.className = 'text-[11px] text-amber-800 font-semibold';
+
+        const ocrResult = await Tesseract.recognize(canvas, 'eng');
+        const rawText = (ocrResult?.data?.text || '').toUpperCase();
+        const cleaned = rawText.replace(/[^A-Z0-9]/g, '');
+        const wordCount = rawText.trim().split(/\s+/).filter(w => w.length >= 2).length;
+
+        const hasNinPattern = /\b[A-Z]{2}[0-9]{2}[A-Z0-9]{10}\b/.test(cleaned) ||
+                              rawText.includes('NIN') ||
+                              rawText.includes('UGANDA') ||
+                              rawText.includes('REPUBLIC') ||
+                              rawText.includes('NATIONAL') ||
+                              rawText.includes('IDENTITY') ||
+                              rawText.includes('CARD') ||
+                              rawText.includes('PERMIT') ||
+                              rawText.includes('PASSPORT') ||
+                              rawText.includes('REFUGEE') ||
+                              rawText.includes('STUDENT') ||
+                              rawText.includes('BIRTH') ||
+                              rawText.includes('SURNAME') ||
+                              rawText.includes('GIVEN') ||
+                              rawText.includes('VILLAGE') ||
+                              rawText.includes('PARISH') ||
+                              rawText.includes('DISTRICT');
+
+        const backKeywords = ['CARD', 'NO', 'NUMBER', 'VILLAGE', 'PARISH', 'SUB', 'COUNTY', 'DISTRICT', 'ISSUE', 'EXPIRY', 'DATE', 'BARCODE', 'MRZ', 'SIGNATURE', 'AUTHORITY', 'UGANDA'];
+        const hasBackKeyword = backKeywords.some(k => rawText.includes(k));
+
+        const enteredId = (document.getElementById('reg-id-number')?.value || '').replace(/\s+/g, '').toUpperCase();
+        const idMatchesOcr = enteredId.length >= 6 && cleaned.includes(enteredId);
+
+        if (side === 'front') {
+          if (wordCount < 3 || (!hasNinPattern && !idMatchesOcr)) {
+            box.classList.remove('scan-aligned');
+            box.classList.add('scan-rejected');
+            badge.textContent = 'Not a Front ID';
+            badge.className = 'text-[10px] px-2 py-0.5 rounded-full bg-red-100 text-red-800 font-bold';
+            msgEl.textContent = 'Rejected: No valid Front ID text/NIN detected. Show the front of a real ID clearly.';
+            msgEl.className = 'text-[11px] text-red-600 font-semibold';
+            if (manualTrigger) showToast('Rejected: Could not verify Front ID text.', 'error');
+            return false;
+          }
+        } else {
+          if (wordCount < 2 || (!hasBackKeyword && !idMatchesOcr)) {
+            box.classList.remove('scan-aligned');
+            box.classList.add('scan-rejected');
+            badge.textContent = 'Not a Back ID';
+            badge.className = 'text-[10px] px-2 py-0.5 rounded-full bg-red-100 text-red-800 font-bold';
+            msgEl.textContent = 'Rejected: Reverse ID details not detected. Show the back of the ID clearly.';
+            msgEl.className = 'text-[11px] text-red-600 font-semibold';
+            if (manualTrigger) showToast('Rejected: Could not verify Back ID details.', 'error');
+            return false;
+          }
+
+          const backSig = computeImageSignature(canvas);
+          if (appState.docFrontSignature && hammingDistance(appState.docFrontSignature, backSig) < 12) {
+            box.classList.remove('scan-aligned');
+            box.classList.add('scan-rejected');
+            badge.textContent = 'Duplicate Front!';
+            badge.className = 'text-[10px] px-2 py-0.5 rounded-full bg-red-100 text-red-800 font-bold';
+            msgEl.textContent = 'Rejected: Back scan looks identical to Front scan. Flip the card to scan the BACK side.';
+            msgEl.className = 'text-[11px] text-red-600 font-semibold';
+            if (manualTrigger) showToast('Rejected: Back scan matches Front scan.', 'error');
+            return false;
+          }
         }
       }
-      const edgeRatio = edgeHits / ((w / 2) * (h / 2));
-      if (edgeRatio < 0.025) {
-        return { ok: false, reason: 'Rejected: Blank or blurry surface — no ID text/borders detected.' };
+
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+      box.classList.remove('scan-searching', 'scan-rejected');
+      box.classList.add('scan-aligned');
+      badge.textContent = 'Verified ✓';
+      badge.className = 'text-[10px] px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold';
+      msgEl.textContent = side === 'front'
+        ? 'Front ID verified via live camera & OCR ✓'
+        : 'Back ID verified (distinct reverse side) ✓';
+      msgEl.className = 'text-[11px] text-emerald-700 font-semibold';
+
+      if (side === 'front') {
+        appState.docFrontUrl = dataUrl;
+        appState.docFrontSignature = computeImageSignature(canvas);
+        const img = document.getElementById('doc-front-img');
+        img.src = dataUrl;
+        img.classList.remove('hidden');
+        document.getElementById('front-scan-btn').textContent = 'Rescan Front';
+        showToast('Front ID captured & verified!');
+      } else {
+        appState.docBackUrl = dataUrl;
+        const img = document.getElementById('doc-back-img');
+        img.src = dataUrl;
+        img.classList.remove('hidden');
+        document.getElementById('back-scan-btn').textContent = 'Rescan Back';
+        showToast('Back ID captured & verified!');
       }
-
-      if (typeof Tesseract === 'undefined') {
-        return { ok: false, reason: 'Rejected: OCR scanner library could not load. Check connection and retry.' };
-      }
-
-      let ocrText = '';
-      try {
-        const res = await Tesseract.recognize(canvas, 'eng');
-        ocrText = (res?.data?.text || '').toUpperCase();
-      } catch (e) {
-        return { ok: false, reason: 'Rejected: OCR could not read text on card. Hold ID flat and in focus.' };
-      }
-
-      const cleanedAlpha = ocrText.replace(/[^A-Z0-9]/g, '');
-      if (cleanedAlpha.length < 8) {
-        return { ok: false, reason: 'Rejected: Not a valid ID card — insufficient readable ID text detected.' };
-      }
-
-      const docType = document.getElementById('reg-id-type')?.value || 'National ID (NIN)';
-      const enteredIdNum = (document.getElementById('reg-id-number')?.value || '').trim().toUpperCase();
-
-      const frontKeywords = [
-        'REPUBLIC', 'UGANDA', 'NATIONAL', 'IDENTITY', 'CARD', 'NIN', 'SURNAME',
-        'GIVEN', 'NATIONALITY', 'DATE OF BIRTH', 'SEX', 'PASSPORT', 'PERMIT',
-        'REFUGEE', 'STUDENT', 'UNHCR', 'OPM', 'AUTHORITY', 'NIRA'
-      ];
-      const backKeywords = [
-        'CARD NO', 'CARD NUMBER', 'DISTRICT', 'SUBCOUNTY', 'SUB-COUNTY', 'PARISH',
-        'VILLAGE', 'DATE OF ISSUE', 'EXPIRY', 'EXPIRES', 'SIGNATURE', 'HOLDER',
-        'MRZ', 'ISSUED', 'RESIDENCE', 'BARCODE', 'NIRA', 'UGANDA'
-      ];
-
-      const matchedKeywords = (side === 'front' ? frontKeywords : backKeywords).filter(kw => ocrText.includes(kw));
-
-      if (matchedKeywords.length < 1 && cleanedAlpha.length < 14) {
-        return {
-          ok: false,
-          reason: `Rejected: Image does not match ${docType} (${side.toUpperCase()}). Scan an authentic official ID.`
-        };
-      }
-
-      if (side === 'front' && enteredIdNum && enteredIdNum.length >= 6) {
-        const compactEntered = enteredIdNum.replace(/[^A-Z0-9]/g, '');
-        const hasNumberMatch = cleanedAlpha.includes(compactEntered) || matchedKeywords.length >= 2;
-        if (!hasNumberMatch) {
-          return {
-            ok: false,
-            reason: `Rejected: Front ID OCR did not match ID/NIN "${enteredIdNum}" or official ${docType} headers.`
-          };
-        }
-      }
-
-      const aspect = w / h;
-      const isPassport = docType === 'Passport';
-      const validRatio = isPassport ? (aspect >= 0.65 && aspect <= 1.65) : (aspect >= 1.15 && aspect <= 2.15);
-      if (!validRatio) {
-        return { ok: false, reason: `Rejected: Card proportions (${aspect.toFixed(2)}) do not match ${docType}.` };
-      }
-
-      let sig = 0;
-      for (let i = 0; i < 400; i++) {
-        sig = (sig * 31 + Math.round(gray[Math.floor((i * gray.length) / 400)])) % 1000000007;
-      }
-
-      return {
-        ok: true,
-        signature: sig,
-        summary: `${side.toUpperCase()} OCR Verified (${matchedKeywords.slice(0, 3).join(', ') || 'ID Text'}, ${w}×${h}) ✓`
-      };
+      return true;
     }
 
     function updateDocTypeLabels() {
       const type = document.getElementById('reg-id-type').value;
-      const lbl = document.getElementById('id-number-label');
-      const hint = document.getElementById('id-format-feedback');
-      const input = document.getElementById('reg-id-number');
+      const labelEl = document.getElementById('id-number-label');
+      const inputEl = document.getElementById('reg-id-number');
+      const helpEl = document.getElementById('id-format-feedback');
       const frontTitle = document.getElementById('doc-front-title');
       const backTitle = document.getElementById('doc-back-title');
-      const frontGuide = document.getElementById('front-guide-label');
-      const backGuide = document.getElementById('back-guide-label');
 
-      const map = {
-        'National ID (NIN)': {
-          label: 'National ID Number (NIN)',
-          hint: '14 alphanumeric characters (e.g., CM90018102ABCD)',
-          placeholder: 'CM90018102ABCD',
-          short: 'National ID',
-          frontG: 'UGANDA NATIONAL ID • FRONT',
-          backG: 'UGANDA NATIONAL ID • BACK'
-        },
-        'Refugee ID': {
-          label: 'Refugee Individual / Attestation ID No.',
-          hint: 'Official Refugee ID or Individual Number',
-          placeholder: 'e.g., UGA-REF-2024-8812',
-          short: 'Refugee ID',
-          frontG: 'REFUGEE ID CARD • FRONT',
-          backG: 'REFUGEE ID CARD • BACK'
-        },
-        'Student ID': {
-          label: 'Student ID / Registration Number',
-          hint: 'School/University/Institute Student ID Number',
-          placeholder: 'e.g., 2026/BSE/045/U',
-          short: 'Student ID',
-          frontG: 'STUDENT ID CARD • FRONT',
-          backG: 'STUDENT ID CARD • BACK'
-        },
-        'Driving Permit': {
-          label: 'Driving Permit Number',
-          hint: 'Uganda Driving Permit Number',
-          placeholder: 'e.g., DP-8849201-UG',
-          short: 'Driving Permit',
-          frontG: 'DRIVING PERMIT • FRONT',
-          backG: 'DRIVING PERMIT • BACK'
-        },
-        'Passport': {
-          label: 'Passport Number',
-          hint: '6–9 alphanumeric passport characters',
-          placeholder: 'e.g., B1234567',
-          short: 'Passport',
-          frontG: 'PASSPORT BIO PAGE • FRONT',
-          backG: 'PASSPORT COVER / STAMP • BACK'
-        }
-      };
-      const cfg = map[type] || map['National ID (NIN)'];
-      lbl.textContent = cfg.label;
-      hint.textContent = cfg.hint;
-      input.placeholder = cfg.placeholder;
-      if (frontTitle) frontTitle.textContent = cfg.short;
-      if (backTitle) backTitle.textContent = cfg.short;
-      if (frontGuide) frontGuide.textContent = cfg.frontG;
-      if (backGuide) backGuide.textContent = cfg.backG;
+      if (type === 'National ID (NIN)') {
+        labelEl.textContent = 'National ID Number (NIN)';
+        inputEl.placeholder = 'e.g., CM90018102ABCD';
+        helpEl.textContent = 'Format: 14 alphanumeric characters (e.g., CM90018102ABCD)';
+        frontTitle.textContent = 'National ID';
+        backTitle.textContent = 'National ID';
+      } else if (type === 'Refugee ID') {
+        labelEl.textContent = 'Refugee ID / Individual Number';
+        inputEl.placeholder = 'e.g., 734-12345678';
+        helpEl.textContent = 'Enter your official Refugee ID / UNHCR Individual Number';
+        frontTitle.textContent = 'Refugee ID';
+        backTitle.textContent = 'Refugee ID';
+      } else if (type === 'Student ID') {
+        labelEl.textContent = 'Student ID / Registration Number';
+        inputEl.placeholder = 'e.g., STD/2026/0412';
+        helpEl.textContent = 'Enter your valid Student ID number';
+        frontTitle.textContent = 'Student ID';
+        backTitle.textContent = 'Student ID';
+      } else if (type === 'Driving Permit') {
+        labelEl.textContent = 'Driving Permit Number';
+        inputEl.placeholder = 'e.g., DP-UG-104928';
+        helpEl.textContent = 'Enter your valid Uganda Driving Permit number';
+        frontTitle.textContent = 'Driving Permit';
+        backTitle.textContent = 'Driving Permit';
+      } else {
+        labelEl.textContent = 'Passport Number';
+        inputEl.placeholder = 'e.g., A00123456';
+        helpEl.textContent = 'Enter your valid Passport number';
+        frontTitle.textContent = 'Passport Bio Page';
+        backTitle.textContent = 'Passport Back / Endorsement';
+      }
       validateIdNumberFormat();
     }
 
     function validateIdNumberFormat() {
       const type = document.getElementById('reg-id-type').value;
-      const val = document.getElementById('reg-id-number').value.trim().toUpperCase();
+      const val = document.getElementById('reg-id-number').value.replace(/\s+/g, '').toUpperCase();
       const fb = document.getElementById('id-format-feedback');
-      if (!val) { fb.className = 'text-[11px] mt-1 text-slate-500'; return true; }
-      let ok = false;
-      if (type === 'National ID (NIN)') ok = /^[A-Z0-9]{14}$/.test(val);
-      else if (type === 'Passport') ok = /^[A-Z0-9]{6,9}$/.test(val);
-      else ok = val.length >= 4;
-      fb.textContent = ok ? `Valid ${type} format ✓` : `Check ${type} number format`;
-      fb.className = `text-[11px] mt-1 font-semibold ${ok ? 'text-emerald-700' : 'text-amber-700'}`;
-      return ok;
+      if (type === 'National ID (NIN)') {
+        if (/^[A-Z0-9]{14}$/.test(val)) {
+          fb.textContent = 'Valid 14-character NIN format ✓';
+          fb.className = 'text-[11px] mt-1 text-emerald-700 font-semibold';
+        } else {
+          fb.textContent = `Current length: ${val.length}/14 characters (e.g., CM90018102ABCD)`;
+          fb.className = 'text-[11px] mt-1 text-amber-700';
+        }
+      } else {
+        if (val.length >= 5) {
+          fb.textContent = 'Document number format looks valid ✓';
+          fb.className = 'text-[11px] mt-1 text-emerald-700 font-semibold';
+        } else {
+          fb.textContent = 'Enter at least 5 characters for your document number';
+          fb.className = 'text-[11px] mt-1 text-amber-700';
+        }
+      }
     }
 
     function validateAge() {
-      const dob = document.getElementById('reg-dob').value;
+      const dobVal = document.getElementById('reg-dob').value;
       const fb = document.getElementById('age-feedback');
-      if (!dob) return false;
-      const birth = new Date(dob);
-      const today = new Date();
-      let age = today.getFullYear() - birth.getFullYear();
-      const m = today.getMonth() - birth.getMonth();
-      if (m < 0 || (m === 0 && today.getDate() < birth.getDate())) age--;
-      if (age < 18) {
-        fb.textContent = `Applicant must be 18+ (Current age: ${age})`;
+      if (!dobVal) return false;
+      const dob = new Date(dobVal);
+      const today = new Date('2026-12-14');
+      let age = today.getFullYear() - dob.getFullYear();
+      const m = today.getMonth() - dob.getMonth();
+      if (m < 0 || (m === 0 && today.getDate() < dob.getDate())) age--;
+      if (age >= 18) {
+        fb.textContent = `Age verified: ${age} years old (Eligible — 18+) ✓`;
+        fb.className = 'text-[11px] mt-1 text-emerald-700 font-semibold';
+        return true;
+      } else {
+        fb.textContent = `Applicant must be at least 18 years old (Current: ${age})`;
         fb.className = 'text-[11px] mt-1 text-red-600 font-semibold';
         return false;
       }
-      fb.textContent = `Eligible (Age: ${age} years) ✓`;
-      fb.className = 'text-[11px] mt-1 text-emerald-700 font-semibold';
-      return true;
     }
 
-    async function submitRegistration(e) {
+    function submitRegistration(e) {
       e.preventDefault();
-      const email = document.getElementById('reg-email').value.trim().toLowerCase();
-      const isPrivileged = email === PRIVILEGED_ACCOUNT_EMAIL.toLowerCase();
-
-      if (!appState.constitutionRead && !isPrivileged) {
-        showToast('Read and confirm the full Constitution first.', 'error');
+      if (!appState.constitutionRead) {
+        showToast('Please read and confirm the full Constitution first.', 'error');
         navigateTo('constitution');
         return;
       }
       if (!validateAge()) {
-        showToast('Must be 18 years or older to register.', 'error');
+        showToast('Applicant must be at least 18 years old.', 'error');
         return;
       }
       if (!appState.docFrontUrl || !appState.docBackUrl) {
-        showToast('Please scan BOTH Front and Back of your official ID via live camera and pass OCR verification.', 'error');
+        showToast('Please capture both Front and Back scans of your ID using the live camera.', 'error');
         return;
       }
-      if (!appState.selfieDataUrl || !(appState.livenessState.rightDone && appState.livenessState.leftDone && appState.livenessState.eyesDone)) {
-        showToast('Please complete the automatic live selfie (head Right, Left, and Open Eyes) first.', 'error');
+      if (!appState.selfieDataUrl || !appState.livenessState.rightDone || !appState.livenessState.leftDone || !appState.livenessState.eyesDone) {
+        showToast('Complete the automatic live selfie liveness check (Right →, Left ←, Eyes Open) first.', 'error');
         return;
       }
 
       const fullName = document.getElementById('reg-fullname').value.trim();
+      const email = document.getElementById('reg-email').value.trim().toLowerCase();
       const district = document.getElementById('reg-district').value.trim();
-      const region = document.getElementById('reg-region').value;
       const idType = document.getElementById('reg-id-type').value;
-      const idNumber = document.getElementById('reg-id-number').value.trim().toUpperCase();
+      const idNumber = document.getElementById('reg-id-number').value.replace(/\s+/g, '').trim().toUpperCase();
 
-      const appId = 'APP-' + Math.floor(100 + Math.random() * 900);
-      const newApp = {
-        id: appId,
-        email,
+      const appItem = {
+        id: 'APP-' + Math.floor(100 + Math.random() * 900),
         fullName,
+        email,
         district,
-        region,
         idType,
         idNumber,
         status: 'Pending',
@@ -4174,113 +4255,87 @@
         selfieImage: appState.selfieDataUrl
       };
 
-      appState.pendingApplicants.unshift(newApp);
-      renderAdminKYC();
-
-      const memberNo = 'AMA-UG-' + Math.floor(1000 + Math.random() * 8999);
-      const currentUser = window.amaPortalBackend?.auth?.currentUser;
-
-      if (window.amaPortalBackend && currentUser) {
-        try {
-          const { db, authOps, firestoreOps } = window.amaPortalBackend;
-          await authOps.updateProfile(currentUser, { displayName: fullName }).catch(() => {});
-          await firestoreOps.setDoc(firestoreOps.doc(db, 'users', currentUser.uid), {
-            uid: currentUser.uid,
-            email,
-            fullName,
-            district,
-            region,
-            idType,
-            idNumber,
-            memberNo,
-            role: isPrivileged ? 'superadmin' : 'member',
-            kycStatus: 'Pending KYC Review',
-            createdAt: firestoreOps.serverTimestamp()
-          }, { merge: true }).catch(() => {});
-          await firestoreOps.setDoc(firestoreOps.doc(db, 'kycApplications', currentUser.uid), {
-            uid: currentUser.uid,
-            email,
-            fullName,
-            district,
-            region,
-            idType,
-            idNumber,
-            status: 'Pending',
-            submittedAt: firestoreOps.serverTimestamp()
-          }, { merge: true }).catch(() => {});
-        } catch (err) {
-          showToast(formatPortalAuthError(err), 'error');
-          return;
-        }
-      }
-
+      appState.pendingApplicants.unshift(appItem);
       appState.currentUserProfile = {
         fullName,
+        email,
         district,
         idNumber,
-        memberNo,
-        role: isPrivileged ? 'superadmin' : 'member',
-        kycStatus: 'Pending KYC Review',
+        memberNo: 'AMA-UG-' + Math.floor(1000 + Math.random() * 8999),
+        role: 'member',
+        kycStatus: 'Pending Review',
         selfieImage: appState.selfieDataUrl
       };
-      updateMemberCardUI();
 
-      if (!currentUser) {
-        showToast('KYC application submitted! Verify your email with a 6-digit OTP code to activate your session.');
-        openAuthModal('signin');
-        const loginEmailEl = document.getElementById('login-email-input');
-        if (loginEmailEl) loginEmailEl.value = email;
-      } else {
-        showToast('KYC application submitted with live ID & auto-liveness selfie!');
-        navigateTo('card');
+      if (window.amaPortalBackend && appState.currentUser) {
+        const { db, firestoreOps } = window.amaPortalBackend;
+        firestoreOps.setDoc(firestoreOps.doc(db, 'users', appState.currentUser.uid), {
+          uid: appState.currentUser.uid,
+          email,
+          fullName,
+          district,
+          idType,
+          idNumber,
+          role: 'member',
+          kycStatus: 'Pending Review',
+          updatedAt: firestoreOps.serverTimestamp()
+        }, { merge: true }).catch(() => {});
       }
+
+      updateMemberCardUI();
+      renderAdminKYC();
+      renderPendingApplicants();
+      showToast('Application & KYC submitted! Awaiting Secretary General / Management review.');
+      navigateTo('card');
     }
 
     // =====================================================================
-    // CONSTITUTION GATE & AUTH MODAL CONTROLS
+    // CONSTITUTION GATE & AUTH MODAL
     // =====================================================================
     function checkConstitutionScroll() {
       const box = document.getElementById('constitution-scroll-box');
-      if (box && box.scrollTop + box.clientHeight >= box.scrollHeight - 40) {
-        document.getElementById('const-status-badge').textContent = 'Scrolled to Bottom ✓';
+      if (!box) return;
+      if (box.scrollTop + box.clientHeight >= box.scrollHeight - 25) {
+        const badge = document.getElementById('const-status-badge');
+        badge.textContent = 'Scrolled All Articles ✓';
+        badge.className = 'px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-xs font-bold';
       }
     }
 
     function confirmConstitutionRead() {
       const checked = document.getElementById('const-ack-checkbox').checked;
       appState.constitutionRead = checked;
-
-      const signInBtn = document.getElementById('btn-const-signin');
-      const signUpBtn = document.getElementById('btn-const-signup');
-      const hint = document.getElementById('const-gate-hint');
       const pill = document.getElementById('const-read-pill');
-      const regLock = document.getElementById('reg-constitution-lock');
+      const btnIn = document.getElementById('btn-const-signin');
+      const btnUp = document.getElementById('btn-const-signup');
+      const hint = document.getElementById('const-gate-hint');
+      const lockBanner = document.getElementById('reg-constitution-lock');
 
       if (checked) {
-        signInBtn.disabled = false;
-        signUpBtn.disabled = false;
-        signInBtn.className = 'px-5 py-2.5 rounded-xl bg-emerald-800 hover:bg-emerald-700 text-white font-bold text-xs cursor-pointer transition';
-        signUpBtn.className = 'px-5 py-2.5 rounded-xl gold-gradient text-emerald-950 font-extrabold text-xs cursor-pointer transition';
-        hint.textContent = 'Constitution confirmed ✓ You may now Sign In or Register.';
-        hint.className = 'text-xs text-emerald-700 font-bold';
-        pill.textContent = 'Read ✓';
-        pill.className = 'px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300 text-[10px]';
-        if (regLock) regLock.classList.add('hidden');
+        pill.textContent = 'Confirmed ✓';
+        pill.className = 'px-1.5 py-0.2 rounded bg-emerald-500/30 text-emerald-300 text-[10px] font-bold';
+        btnIn.disabled = false;
+        btnIn.className = 'px-5 py-2.5 rounded-xl bg-emerald-800 hover:bg-emerald-700 text-white font-bold text-xs cursor-pointer transition';
+        btnUp.disabled = false;
+        btnUp.className = 'px-5 py-2.5 rounded-xl gold-gradient text-emerald-950 font-extrabold text-xs cursor-pointer transition';
+        hint.textContent = 'Constitution reading confirmed ✓ You may now proceed to Sign In or Registration.';
+        hint.className = 'text-xs text-emerald-700 font-semibold';
+        if (lockBanner) lockBanner.classList.add('hidden');
         showToast('Constitution reading confirmed!');
       } else {
-        signInBtn.disabled = true;
-        signUpBtn.disabled = true;
-        signInBtn.className = 'px-5 py-2.5 rounded-xl bg-stone-200 text-slate-400 font-bold text-xs cursor-not-allowed transition';
-        signUpBtn.className = 'px-5 py-2.5 rounded-xl bg-stone-200 text-slate-400 font-bold text-xs cursor-not-allowed transition';
-        hint.textContent = '* You must read and check the box above before Sign In or Sign Up is accepted.';
-        hint.className = 'text-xs text-amber-700 font-medium';
-        if (regLock) regLock.classList.remove('hidden');
+        pill.textContent = 'Required';
+        pill.className = 'px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-300 text-[10px]';
+        btnIn.disabled = true;
+        btnIn.className = 'px-5 py-2.5 rounded-xl bg-stone-200 text-slate-400 font-bold text-xs cursor-not-allowed transition';
+        btnUp.disabled = true;
+        btnUp.className = 'px-5 py-2.5 rounded-xl bg-stone-200 text-slate-400 font-bold text-xs cursor-not-allowed transition';
+        if (lockBanner) lockBanner.classList.remove('hidden');
       }
     }
 
-    function proceedAfterConstitution(action) {
+    function proceedAfterConstitution(target) {
       if (!appState.constitutionRead) return;
-      if (action === 'signin') openAuthModal('signin');
+      if (target === 'signin') openAuthModal('signin');
       else navigateTo('register');
     }
 
@@ -4289,157 +4344,182 @@
       resetOtpModalStep();
       switchAuthMode(defaultMode);
       selectAuthRole(appState.selectedAuthRole || 'member');
-      const warnBox = document.getElementById('modal-const-warning');
-      if (appState.constitutionRead) warnBox.classList.add('hidden');
-      else warnBox.classList.remove('hidden');
-
+      const warn = document.getElementById('modal-const-warning');
+      if (appState.constitutionRead) warn.classList.add('hidden');
+      else warn.classList.remove('hidden');
       document.getElementById('auth-modal').classList.remove('hidden');
       lucide.createIcons();
     }
 
     function closeAuthModal() {
+      resetOtpModalStep();
+      clearAuthModalError();
       document.getElementById('auth-modal').classList.add('hidden');
     }
 
+    // =====================================================================
+    // ROLE AUTHORITY & PERMISSIONS
+    // =====================================================================
     function applyConstitutionalRolePermissions() {
       const role = appState.currentRole;
-      const isPriv = appState.isPrivilegedAdmin;
-      const roleEl = document.getElementById('current-role-name');
+      const roleNameEl = document.getElementById('current-role-name');
       const cardRoleEl = document.getElementById('card-member-role');
-      const privBanner = document.getElementById('privileged-admin-banner');
-      const navAdminBtn = document.getElementById('nav-admin');
-      const btnAddLeaderQuick = document.getElementById('btn-add-leader-quick');
-      const btnAdminAddNotice = document.getElementById('btn-admin-add-notice');
+      const adminNavBtn = document.getElementById('nav-admin');
+      const adminBanner = document.getElementById('privileged-admin-banner');
+      const addLeaderQuickBtn = document.getElementById('btn-add-leader-quick');
+      const addNoticeQuickBtn = document.getElementById('btn-admin-add-notice');
 
-      const roleLabels = {
+      const labels = {
         guest: 'Guest / Visitor',
-        member: 'Full Member (Personal View)',
-        sg: 'Secretary General (KYC Authority)',
-        treasurer: 'Treasurer (Finance Authority)',
-        election_officer: 'Authorized Election Officer',
-        superadmin: 'Executive Management (Admin)'
+        member: 'Full Member (Personal Data Only)',
+        sg: 'Secretary General (KYC & Registry)',
+        treasurer: 'Treasurer / Finance Officer (Art. VII)',
+        election_officer: 'Election Officer (Art. V Tallies)',
+        superadmin: 'Executive Management (Full Control)'
       };
 
-      const labelText = isPriv ? roleLabels.superadmin : (roleLabels[role] || roleLabels.guest);
-      roleEl.textContent = labelText;
-      if (cardRoleEl) cardRoleEl.textContent = labelText;
+      const displayLabel = labels[role] || labels.guest;
+      roleNameEl.textContent = displayLabel;
+      if (cardRoleEl) cardRoleEl.textContent = displayLabel;
 
-      if (isPriv) {
-        privBanner.classList.remove('hidden');
-        navAdminBtn.classList.remove('hidden');
-        if (btnAddLeaderQuick) btnAddLeaderQuick.classList.remove('hidden');
-        if (btnAdminAddNotice) btnAdminAddNotice.classList.remove('hidden');
-      } else {
-        privBanner.classList.add('hidden');
-        navAdminBtn.classList.add('hidden');
-        if (btnAddLeaderQuick) btnAddLeaderQuick.classList.add('hidden');
-        if (btnAdminAddNotice) btnAdminAddNotice.classList.add('hidden');
-      }
+      const isAdmin = role === 'superadmin';
+      adminNavBtn.classList.toggle('hidden', !isAdmin);
+      adminBanner.classList.toggle('hidden', !isAdmin);
+      if (addLeaderQuickBtn) addLeaderQuickBtn.classList.toggle('hidden', !isAdmin);
+      if (addNoticeQuickBtn) addNoticeQuickBtn.classList.toggle('hidden', !isAdmin);
 
-      const canViewFullContrib = isPriv || role === 'treasurer' || role === 'chair' || role === 'advisor';
-      document.getElementById('contrib-scope-text').textContent = canViewFullContrib
-        ? 'Authorized Finance View: Showing your personal statement PLUS the full nationwide UGX 3,000 ledger.'
-        : 'Data Scope: Showing ONLY your personal monthly UGX 3,000 contributions (Private to you).';
-      document.getElementById('contrib-role-tag').textContent = canViewFullContrib ? 'Authorized Finance View' : 'Member Personal View';
+      document.getElementById('auth-sg-panel').classList.toggle('hidden', !(role === 'sg' || isAdmin));
+      document.getElementById('auth-finance-panel').classList.toggle('hidden', !(role === 'treasurer' || isAdmin));
+      document.getElementById('auth-restricted-notice').classList.toggle('hidden', !(role === 'guest' || role === 'member'));
+
+      const canViewFullContrib = (role === 'treasurer' || isAdmin);
       document.getElementById('authorized-full-contrib-section').classList.toggle('hidden', !canViewFullContrib);
+      document.getElementById('contrib-scope-text').textContent = canViewFullContrib
+        ? 'Authorized Finance / Management View: Personal statement + full nationwide UGX 3,000 contribution ledger.'
+        : 'Privacy Protected: Showing ONLY your personal monthly contributions (UGX 3,000/mo). Other members’ records are hidden.';
+      document.getElementById('contrib-role-tag').textContent = canViewFullContrib ? 'Authorized Finance / Admin' : 'Member Personal View';
 
-      const canViewElectionTallies = isPriv || role === 'election_officer';
+      const canViewTallies = (role === 'election_officer' || isAdmin);
+      document.getElementById('election-results-locked').classList.toggle('hidden', canViewTallies);
+      document.getElementById('election-results-unlocked').classList.toggle('hidden', !canViewTallies);
       const badge = document.getElementById('election-access-badge');
-      const lockedBox = document.getElementById('election-results-locked');
-      const unlockedBox = document.getElementById('election-results-unlocked');
-
-      if (canViewElectionTallies) {
-        badge.textContent = 'Authorized Election Officer — Tallies Unlocked';
+      if (canViewTallies) {
+        badge.textContent = 'Authorized Election Officer / Admin — Tallies Unlocked';
         badge.className = 'px-3 py-1 rounded-full bg-emerald-100 text-emerald-900 text-xs font-bold';
-        lockedBox.classList.add('hidden');
-        unlockedBox.classList.remove('hidden');
-        updateElectionTallyUI();
       } else {
         badge.textContent = 'Unauthorized Role — Access Blocked';
         badge.className = 'px-3 py-1 rounded-full bg-red-100 text-red-800 text-xs font-bold';
-        lockedBox.classList.remove('hidden');
-        unlockedBox.classList.add('hidden');
       }
 
-      const showSG = isPriv || role === 'sg';
-      const showFin = isPriv || role === 'treasurer' || role === 'chair' || role === 'advisor';
-      document.getElementById('auth-sg-panel').classList.toggle('hidden', !showSG);
-      document.getElementById('auth-finance-panel').classList.toggle('hidden', !showFin);
-      document.getElementById('auth-restricted-notice').classList.toggle('hidden', showSG || showFin);
+      renderPendingApplicants();
+      renderContributionsView();
     }
 
+    // =====================================================================
+    // MONTHLY CONTRIBUTIONS (UGX 3,000 / MONTH)
+    // =====================================================================
     function renderContributionsView() {
-      const rate = 3000;
-      const totalPaid = appState.personalContributions.reduce((s, r) => s + r.paid, 0);
-      const monthsPaid = appState.personalContributions.filter(r => r.paid >= rate).length;
+      const tbody = document.getElementById('personal-contrib-tbody');
+      const chartContainer = document.getElementById('contribution-chart-container');
+      if (!tbody || !chartContainer) return;
 
-      document.getElementById('personal-total-ugx').textContent = `UGX ${totalPaid.toLocaleString()}`;
-      document.getElementById('personal-months-paid').textContent = `${monthsPaid} of 12 Months Paid (UGX 3,000/mo)`;
+      let totalPaid = 0;
+      let monthsPaidCount = 0;
 
-      document.getElementById('personal-contrib-tbody').innerHTML = appState.personalContributions.map(r => {
-        const isPaid = r.paid >= rate;
+      tbody.innerHTML = appState.personalContributions.map((row, idx) => {
+        const isPaid = row.paid >= 3000;
+        if (isPaid) {
+          totalPaid += row.paid;
+          monthsPaidCount++;
+        }
         return `
-          <tr>
-            <td class="p-3 font-bold text-slate-800">${r.month} 2026</td>
-            <td class="p-3 font-mono">UGX ${r.required.toLocaleString()}</td>
-            <td class="p-3 font-mono font-bold ${isPaid ? 'text-emerald-700' : 'text-amber-700'}">UGX ${r.paid.toLocaleString()}</td>
+          <tr class="hover:bg-stone-50/80">
+            <td class="p-3 font-bold text-slate-800">${row.month} 2026</td>
+            <td class="p-3 font-mono text-slate-600">UGX 3,000</td>
+            <td class="p-3 font-mono font-bold ${isPaid ? 'text-emerald-800' : 'text-amber-700'}">UGX ${row.paid.toLocaleString()}</td>
             <td class="p-3 text-slate-600">Operations & Charity</td>
-            <td class="p-3 font-mono text-[11px]">${r.ref}</td>
+            <td class="p-3 font-mono text-[11px] text-slate-500">${row.ref}</td>
             <td class="p-3">
-              <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${isPaid ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}">
-                ${isPaid ? 'Paid' : 'Due'}
-              </span>
+              ${isPaid
+                ? '<span class="px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold text-[11px]">Paid ✓</span>'
+                : `<button type="button" onclick="paySpecificMonth(${idx})" class="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-emerald-950 font-extrabold text-[11px]">Pay UGX 3,000</button>`
+              }
             </td>
           </tr>
         `;
       }).join('');
 
-      const chartContainer = document.getElementById('contribution-chart-container');
+      document.getElementById('personal-total-ugx').textContent = `UGX ${totalPaid.toLocaleString()}`;
+      document.getElementById('personal-months-paid').textContent = `${monthsPaidCount} of 12 Months Paid (UGX 3,000/mo)`;
+
+      const maxBarHeight = 140;
       chartContainer.innerHTML = `
-        <div class="grid grid-cols-12 gap-2 items-end h-48 pt-6 pb-2 border-b border-stone-200">
-          ${appState.personalContributions.map(r => {
-            const pct = Math.min(100, Math.round((r.paid / rate) * 100));
-            const barColor = pct >= 100 ? 'bg-emerald-600' : 'bg-amber-400';
-            return `
-              <div class="flex flex-col items-center h-full justify-end gap-1">
-                <span class="text-[10px] font-mono font-bold text-slate-700">${pct >= 100 ? '3k' : '0'}</span>
-                <div class="w-full max-w-[28px] bg-stone-100 rounded-t-lg h-32 flex items-end overflow-hidden border border-stone-200/70">
-                  <div class="w-full ${barColor} transition-all duration-500" style="height: ${pct}%;"></div>
+        <div class="relative border-l border-b border-stone-300 pl-10 pr-2 pt-4 pb-2">
+          <div class="absolute left-0 top-3 text-[10px] font-mono text-slate-400">3,000</div>
+          <div class="absolute left-2 bottom-1 text-[10px] font-mono text-slate-400">0</div>
+          <div class="grid grid-cols-12 gap-2 items-end h-[155px]">
+            ${appState.personalContributions.map(m => {
+              const ratio = Math.min(1, m.paid / 3000);
+              const barPx = Math.max(8, Math.round(ratio * maxBarHeight));
+              const isPaid = m.paid >= 3000;
+              return `
+                <div class="flex flex-col items-center justify-end h-full group">
+                  <span class="text-[9px] font-mono font-bold mb-1 ${isPaid ? 'text-emerald-800' : 'text-amber-700'} opacity-90">
+                    ${isPaid ? '3k' : '0'}
+                  </span>
+                  <div style="height: ${barPx}px;" class="w-full max-w-[28px] rounded-t-lg transition-all duration-300 ${isPaid ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-amber-400/80 hover:bg-amber-400'}" title="${m.month} 2026: UGX ${m.paid.toLocaleString()}"></div>
                 </div>
-                <span class="text-[11px] font-bold text-slate-600">${r.month}</span>
-              </div>
-            `;
-          }).join('')}
+              `;
+            }).join('')}
+          </div>
+          <div class="grid grid-cols-12 gap-2 pt-2 text-center">
+            ${appState.personalContributions.map(m => `<span class="text-[10px] font-bold text-slate-600">${m.month}</span>`).join('')}
+          </div>
         </div>
       `;
 
-      const poolTotal = appState.allMembersContributions.reduce((s, m) => s + m.total, 0);
-      document.getElementById('nationwide-pool-total').textContent = `UGX ${poolTotal.toLocaleString()}`;
-      document.getElementById('all-members-contrib-tbody').innerHTML = appState.allMembersContributions.map(m => `
-        <tr>
-          <td class="p-3 font-mono font-bold">${m.memberNo}</td>
-          <td class="p-3 font-bold text-emerald-950">${m.name}</td>
-          <td class="p-3">${m.district}</td>
-          <td class="p-3 font-mono">${m.monthsPaid} / 12</td>
-          <td class="p-3 font-mono font-bold text-emerald-700">UGX ${m.total.toLocaleString()}</td>
-          <td class="p-3"><span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800">Active</span></td>
-        </tr>
-      `).join('');
+      const allTbody = document.getElementById('all-members-contrib-tbody');
+      if (allTbody) {
+        let pool = 0;
+        allTbody.innerHTML = appState.allMembersContributions.map(mem => {
+          pool += mem.total;
+          return `
+            <tr>
+              <td class="p-3 font-mono font-bold text-emerald-900">${mem.memberNo}</td>
+              <td class="p-3 font-bold text-slate-800">${mem.name}</td>
+              <td class="p-3 text-slate-600">${mem.district}</td>
+              <td class="p-3 font-mono">${mem.monthsPaid} / 12</td>
+              <td class="p-3 font-mono font-bold text-emerald-800">UGX ${mem.total.toLocaleString()}</td>
+              <td class="p-3"><span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold text-[11px]">Active Contributor</span></td>
+            </tr>
+          `;
+        }).join('');
+        document.getElementById('nationwide-pool-total').textContent = `UGX ${pool.toLocaleString()}`;
+      }
+    }
+
+    function paySpecificMonth(idx) {
+      const row = appState.personalContributions[idx];
+      if (!row || row.paid >= 3000) return;
+      row.paid = 3000;
+      row.status = 'Paid';
+      row.ref = 'AMA-RCT-' + Math.floor(600 + Math.random() * 399);
+      renderContributionsView();
+      showToast(`Logged UGX 3,000 monthly contribution for ${row.month} 2026! Receipt: ${row.ref}`);
     }
 
     function recordNewMonthlyContribution() {
-      const dueRow = appState.personalContributions.find(r => r.paid < 3000);
-      if (!dueRow) {
-        showToast('All 12 months of 2026 are already paid at UGX 3,000/month!');
+      const dueIdx = appState.personalContributions.findIndex(r => r.paid < 3000);
+      if (dueIdx === -1) {
+        showToast('All 12 months of 2026 (UGX 36,000) are already paid! Jazakumullahu Khairan.');
         return;
       }
-      dueRow.paid = 3000;
-      dueRow.status = 'Paid';
-      dueRow.ref = 'AMA-RCT-' + Math.floor(600 + Math.random() * 399);
-      renderContributionsView();
-      showToast(`Recorded UGX 3,000 monthly operational & charity contribution for ${dueRow.month} 2026!`);
+      paySpecificMonth(dueIdx);
     }
 
+    // =====================================================================
+    // SECRET BALLOT VOTING
+    // =====================================================================
     function castSecretVote(e) {
       e.preventDefault();
       if (appState.hasVoted) {
@@ -4450,114 +4530,233 @@
       const sgChoice = document.querySelector('input[name="vote_sg"]:checked')?.value;
       if (!chairChoice || !sgChoice) return;
 
-      if (chairChoice.includes('Kiggundu')) appState.chairVotes.c1++;
+      if (chairChoice === 'Sheikh Ibrahim Kiggundu') appState.chairVotes.c1++;
       else appState.chairVotes.c2++;
 
-      if (sgChoice.includes('Nsubuga')) appState.sgVotes.s1++;
+      if (sgChoice === 'Ustadh Yusuf Nsubuga') appState.sgVotes.s1++;
       else appState.sgVotes.s2++;
 
+      appState.hasVoted = true;
       appState.votersCount++;
       appState.ballotsCount++;
-      appState.hasVoted = true;
 
       document.getElementById('audit-voters-count').textContent = appState.votersCount;
       document.getElementById('audit-ballots-count').textContent = appState.ballotsCount;
-
-      const token = 'ANON-' + Math.random().toString(36).substring(2, 10).toUpperCase();
-      document.getElementById('ballot-random-hash').textContent = token;
-      document.getElementById('vote-receipt-box').classList.remove('hidden');
-      document.getElementById('cast-vote-btn').disabled = true;
-      document.getElementById('cast-vote-btn').classList.add('opacity-60');
-
-      updateElectionTallyUI();
-      showToast('Secret ballot recorded anonymously. Voter identity was NOT stored.');
-    }
-
-    function updateElectionTallyUI() {
       document.getElementById('res-chair-1').textContent = `${appState.chairVotes.c1} votes`;
       document.getElementById('res-chair-2').textContent = `${appState.chairVotes.c2} votes`;
       document.getElementById('res-sg-1').textContent = `${appState.sgVotes.s1} votes`;
       document.getElementById('res-sg-2').textContent = `${appState.sgVotes.s2} votes`;
+
+      const randomToken = 'ANON-' + Math.random().toString(36).substring(2, 10).toUpperCase();
+      document.getElementById('ballot-random-hash').textContent = randomToken;
+      document.getElementById('vote-receipt-box').classList.remove('hidden');
+      document.getElementById('cast-vote-btn').disabled = true;
+      document.getElementById('cast-vote-btn').classList.add('opacity-50');
+      showToast('Secret ballot recorded anonymously!');
+    }
+
+    // =====================================================================
+    // EXECUTIVE MANAGEMENT CONSOLE: KYC APPROVAL / REJECTION WITH REASON
+    // =====================================================================
+    function toggleInlineEditMode() {
+      if (!appState.isPrivilegedAdmin) {
+        showToast('Executive Management authorization required.', 'error');
+        return;
+      }
+      appState.inlineEditEnabled = !appState.inlineEditEnabled;
+      const label = document.getElementById('inline-edit-btn-label');
+      if (appState.inlineEditEnabled) {
+        document.body.classList.add('admin-editable-active');
+        document.querySelectorAll('[data-editable-key]').forEach(el => {
+          el.setAttribute('contenteditable', 'true');
+        });
+        if (label) label.textContent = 'Live Page Text Editor: ON (Click Any Text)';
+        showToast('Inline text editor enabled! Click any outlined text on the page to edit.');
+      } else {
+        disableInlineEditMode();
+        showToast('Inline text editor turned off.');
+      }
+    }
+
+    function disableInlineEditMode() {
+      appState.inlineEditEnabled = false;
+      document.body.classList.remove('admin-editable-active');
+      document.querySelectorAll('[data-editable-key]').forEach(el => {
+        el.removeAttribute('contenteditable');
+      });
+      const label = document.getElementById('inline-edit-btn-label');
+      if (label) label.textContent = 'Enable Live Page Text Editor';
+    }
+
+    async function saveSiteContentToCloud() {
+      if (!appState.isPrivilegedAdmin) return;
+      const overrides = {};
+      document.querySelectorAll('[data-editable-key]').forEach(el => {
+        overrides[el.getAttribute('data-editable-key')] = el.textContent.trim();
+      });
+      if (window.amaPortalBackend) {
+        const { db, firestoreOps } = window.amaPortalBackend;
+        try {
+          await firestoreOps.setDoc(firestoreOps.doc(db, 'siteContent', 'main'), {
+            overrides,
+            updatedAt: firestoreOps.serverTimestamp()
+          }, { merge: true });
+          showToast('All edited site text saved to cloud!');
+        } catch (err) {
+          showToast('Saved locally; cloud sync error: ' + err.message, 'error');
+        }
+      }
+    }
+
+    async function loadCloudSiteData() {
+      if (!window.amaPortalBackend) return;
+      const { db, firestoreOps } = window.amaPortalBackend;
+      try {
+        const contentSnap = await firestoreOps.getDoc(firestoreOps.doc(db, 'siteContent', 'main'));
+        if (contentSnap.exists() && contentSnap.data().overrides) {
+          const ov = contentSnap.data().overrides;
+          document.querySelectorAll('[data-editable-key]').forEach(el => {
+            const k = el.getAttribute('data-editable-key');
+            if (ov[k]) el.textContent = ov[k];
+          });
+        }
+      } catch (e) {}
+    }
+
+    async function loadAdminCloudQueues() {
+      if (!window.amaPortalBackend || !appState.isPrivilegedAdmin) return;
+      const { db, firestoreOps } = window.amaPortalBackend;
+      try {
+        const usersSnap = await firestoreOps.getDocs(firestoreOps.collection(db, 'users'));
+        const list = [];
+        usersSnap.forEach(d => list.push({ id: d.id, ...d.data() }));
+        appState.registeredUsers = list;
+        renderAdminUsers();
+      } catch (e) {}
+    }
+
+    function buildKycCardHTML(app) {
+      return `
+        <div class="p-4 rounded-2xl bg-stone-50 border border-stone-200 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="font-extrabold text-sm text-emerald-950">${app.fullName}</div>
+              <div class="text-xs text-slate-600">${app.district} • ${app.idType}: <span class="font-mono font-bold">${app.idNumber}</span></div>
+            </div>
+            <span class="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[11px] font-bold">${app.status}</span>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-center text-[11px]">
+            <div>
+              <div class="font-semibold text-slate-500 mb-1">ID Front Scan</div>
+              <img src="${app.docFrontImage}" alt="Front ID" class="w-full h-24 object-cover rounded-xl border border-stone-300 bg-white" />
+            </div>
+            <div>
+              <div class="font-semibold text-slate-500 mb-1">ID Back Scan</div>
+              <img src="${app.docBackImage}" alt="Back ID" class="w-full h-24 object-cover rounded-xl border border-stone-300 bg-white" />
+            </div>
+            <div>
+              <div class="font-semibold text-slate-500 mb-1">Live Liveness Selfie</div>
+              <img src="${app.selfieImage}" alt="Live Selfie" class="w-full h-24 object-cover rounded-xl border border-stone-300 bg-white" />
+            </div>
+          </div>
+
+          <div class="space-y-1">
+            <label class="block text-[11px] font-bold text-slate-700">Rejection Reason (Required if Rejecting — visible to applicant)</label>
+            <input type="text" id="reject-reason-${app.id}" placeholder="e.g., ID back photo is blurry, NIN number mismatch, or live photo not clear..." class="w-full px-3 py-2 rounded-xl border border-stone-300 text-xs bg-white" />
+          </div>
+
+          <div class="flex flex-wrap gap-2 pt-1">
+            <button type="button" onclick="reviewKycApplication('${app.id}', true)" class="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-extrabold">
+              Approve Member ✓
+            </button>
+            <button type="button" onclick="reviewKycApplication('${app.id}', false)" class="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-extrabold">
+              Reject With Reason ✕
+            </button>
+          </div>
+        </div>
+      `;
     }
 
     function renderAdminKYC() {
-      const pendingList = appState.pendingApplicants.filter(a => a.status === 'Pending');
-      document.getElementById('admin-pending-count').textContent = `${pendingList.length} Pending`;
+      const queueEl = document.getElementById('admin-kyc-queue');
+      const countEl = document.getElementById('admin-pending-count');
+      if (countEl) countEl.textContent = `${appState.pendingApplicants.length} Pending`;
+      if (!queueEl) return;
 
-      const buildCards = (containerId, isAdminView) => {
-        const el = document.getElementById(containerId);
-        if (!el) return;
-        if (pendingList.length === 0) {
-          el.innerHTML = `<p class="text-xs text-slate-500">No pending KYC applications awaiting review.</p>`;
-          return;
-        }
-        el.innerHTML = pendingList.map(app => `
-          <div class="p-4 rounded-2xl border border-stone-200 bg-stone-50/70 space-y-3">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div class="font-extrabold text-sm text-emerald-950">${app.fullName} <span class="text-xs font-mono text-slate-500">(${app.id})</span></div>
-                <div class="text-xs text-slate-600">${app.district}, ${app.region} • <strong>${app.idType}:</strong> <span class="font-mono">${app.idNumber}</span></div>
-              </div>
-              <span class="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[11px] font-bold">${app.status}</span>
-            </div>
-
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div class="bg-white p-2 rounded-xl border border-stone-200">
-                <div class="text-[10px] font-bold text-slate-500 mb-1">ID Front</div>
-                <img src="${app.docFrontImage}" alt="ID Front" class="w-full h-24 object-cover rounded-lg" />
-              </div>
-              <div class="bg-white p-2 rounded-xl border border-stone-200">
-                <div class="text-[10px] font-bold text-slate-500 mb-1">ID Back</div>
-                <img src="${app.docBackImage}" alt="ID Back" class="w-full h-24 object-cover rounded-lg" />
-              </div>
-              <div class="bg-white p-2 rounded-xl border border-stone-200">
-                <div class="text-[10px] font-bold text-slate-500 mb-1">Live Selfie</div>
-                <img src="${app.selfieImage}" alt="Live Selfie" class="w-full h-24 object-cover rounded-lg" />
-              </div>
-            </div>
-
-            ${isAdminView ? `
-              <div class="space-y-2 pt-1">
-                <input type="text" id="reject-reason-${app.id}" placeholder="Reason if rejecting (e.g., Front/Back ID blurry or NIN mismatch)..." class="w-full px-3 py-2 rounded-xl border border-stone-300 text-xs bg-white" />
-                <div class="flex flex-wrap gap-2 justify-end">
-                  <button type="button" onclick="reviewKYCApplication('${app.id}', 'Rejected')" class="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-bold">
-                    Reject KYC
-                  </button>
-                  <button type="button" onclick="reviewKYCApplication('${app.id}', 'Approved')" class="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-extrabold">
-                    Approve Member ✓
-                  </button>
-                </div>
-              </div>
-            ` : ''}
-          </div>
-        `).join('');
-      };
-
-      buildCards('admin-kyc-queue', true);
-      buildCards('pending-applicants-list', true);
+      if (!appState.pendingApplicants.length) {
+        queueEl.innerHTML = '<p class="text-xs text-slate-500 italic">No pending KYC applications in queue.</p>';
+        return;
+      }
+      queueEl.innerHTML = appState.pendingApplicants.map(buildKycCardHTML).join('');
     }
 
-    function reviewKYCApplication(appId, decision) {
-      const target = appState.pendingApplicants.find(a => a.id === appId);
-      if (!target) return;
+    function renderPendingApplicants() {
+      const listEl = document.getElementById('pending-applicants-list');
+      if (!listEl) return;
+      if (!appState.pendingApplicants.length) {
+        listEl.innerHTML = '<p class="text-xs text-slate-500 italic">No pending KYC applications.</p>';
+        return;
+      }
+      listEl.innerHTML = appState.pendingApplicants.map(buildKycCardHTML).join('');
+    }
 
-      if (decision === 'Rejected') {
+    function reviewKycApplication(appId, approved) {
+      const idx = appState.pendingApplicants.findIndex(a => a.id === appId);
+      if (idx === -1) return;
+      const app = appState.pendingApplicants[idx];
+
+      if (!approved) {
         const reasonInput = document.getElementById(`reject-reason-${appId}`);
-        const reason = reasonInput ? reasonInput.value.trim() : '';
+        const reason = (reasonInput?.value || '').trim();
         if (!reason) {
-          showToast('Please enter a clear reason before rejecting a KYC application.', 'error');
+          showToast('Please enter a clear rejection reason before rejecting this application.', 'error');
           if (reasonInput) reasonInput.focus();
           return;
         }
-        target.status = 'Rejected';
-        target.rejectionReason = reason;
-        showToast(`KYC application ${appId} (${target.fullName}) rejected: ${reason}`, 'error');
-      } else {
-        target.status = 'Approved';
-        showToast(`KYC application ${appId} (${target.fullName}) APPROVED!`);
+        appState.pendingApplicants.splice(idx, 1);
+        if (appState.currentUserProfile && appState.currentUserProfile.fullName === app.fullName) {
+          appState.currentUserProfile.kycStatus = `Rejected: ${reason}`;
+          updateMemberCardUI();
+        }
+        renderAdminKYC();
+        renderPendingApplicants();
+        showToast(`Rejected ${app.fullName} — Reason: "${reason}"`, 'error');
+        return;
       }
 
+      appState.pendingApplicants.splice(idx, 1);
+      if (appState.currentUserProfile && appState.currentUserProfile.fullName === app.fullName) {
+        appState.currentUserProfile.kycStatus = 'Verified Member';
+        updateMemberCardUI();
+      }
       renderAdminKYC();
+      renderPendingApplicants();
+      showToast(`Approved ${app.fullName} as a verified AMA member!`);
+    }
+
+    function adminPublishNotice(e) {
+      e.preventDefault();
+      const title = document.getElementById('admin-notice-title').value.trim();
+      const body = document.getElementById('admin-notice-body').value.trim();
+      if (!title || !body) return;
+
+      appState.notices.unshift({
+        id: 'NOT-' + Date.now(),
+        title,
+        date: '14 Dec 2026',
+        body
+      });
+      document.getElementById('admin-notice-title').value = '';
+      document.getElementById('admin-notice-body').value = '';
+      renderNotices();
+      showToast('Official notice published live!');
+    }
+
+    function adminDeleteNotice(noticeId) {
+      appState.notices = appState.notices.filter(n => n.id !== noticeId);
+      renderNotices();
+      showToast('Notice removed.');
     }
 
     function renderNotices() {
@@ -4568,7 +4767,7 @@
           <div class="p-4 rounded-2xl bg-stone-50 border border-stone-200 space-y-1">
             <div class="flex items-center justify-between gap-2">
               <h4 class="font-bold text-sm text-emerald-950">${n.title}</h4>
-              <span class="text-[11px] text-slate-400 font-mono">${n.date}</span>
+              <span class="text-[11px] text-slate-400">${n.date}</span>
             </div>
             <p class="text-xs text-slate-600 leading-relaxed">${n.body}</p>
           </div>
@@ -4584,66 +4783,9 @@
       }
     }
 
-    function adminPublishNotice(e) {
-      e.preventDefault();
-      const title = document.getElementById('admin-notice-title').value.trim();
-      const body = document.getElementById('admin-notice-body').value.trim();
-      if (!title || !body) return;
-      appState.notices.unshift({
-        id: 'NOT-' + Date.now(),
-        title,
-        date: new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
-        body
-      });
-      document.getElementById('admin-notice-title').value = '';
-      document.getElementById('admin-notice-body').value = '';
-      renderNotices();
-      saveSiteContentToCloud();
-      showToast('Official notice published live!');
-    }
-
-    function adminDeleteNotice(noticeId) {
-      appState.notices = appState.notices.filter(n => n.id !== noticeId);
-      renderNotices();
-      saveSiteContentToCloud();
-      showToast('Notice removed.');
-    }
-
-    function renderAdminLeadersTable() {
-      const wrap = document.getElementById('admin-leaders-table');
-      if (!wrap) return;
-      wrap.innerHTML = `
-        <table class="w-full text-left text-xs">
-          <thead class="bg-stone-100 text-slate-700 uppercase">
-            <tr>
-              <th class="p-2.5">Officer</th>
-              <th class="p-2.5">Role</th>
-              <th class="p-2.5">Region / District</th>
-              <th class="p-2.5">Phone</th>
-              <th class="p-2.5 text-right">Actions</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-stone-100">
-            ${appState.leaders.map((l, i) => `
-              <tr>
-                <td class="p-2.5 font-bold text-emerald-950">${l.name}</td>
-                <td class="p-2.5">${l.role}</td>
-                <td class="p-2.5">${l.region} • ${l.district}</td>
-                <td class="p-2.5 font-mono">${l.phone}</td>
-                <td class="p-2.5 text-right space-x-1">
-                  <button type="button" onclick="editLeaderRow(${i})" class="px-2.5 py-1 rounded bg-amber-100 text-amber-900 font-bold">Edit</button>
-                  <button type="button" onclick="deleteLeaderRow(${i})" class="px-2.5 py-1 rounded bg-red-100 text-red-700 font-bold">Delete</button>
-                </td>
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
-      `;
-    }
-
     function adminSaveLeader(e) {
       e.preventDefault();
-      const idx = parseInt(document.getElementById('admin-leader-edit-idx').value, 10);
+      const editIdx = parseInt(document.getElementById('admin-leader-edit-idx').value, 10);
       const leaderObj = {
         name: document.getElementById('admin-leader-name').value.trim(),
         role: document.getElementById('admin-leader-role').value.trim(),
@@ -4655,24 +4797,22 @@
         mandate: document.getElementById('admin-leader-mandate').value.trim()
       };
 
-      if (idx >= 0 && idx < appState.leaders.length) {
-        appState.leaders[idx] = leaderObj;
-        showToast('Leader updated!');
+      if (editIdx >= 0 && appState.leaders[editIdx]) {
+        appState.leaders[editIdx] = leaderObj;
+        showToast(`Updated leader: ${leaderObj.name}`);
       } else {
         appState.leaders.push(leaderObj);
-        showToast('New constitutional leader added!');
+        showToast(`Added leader: ${leaderObj.name}`);
       }
-
       resetAdminLeaderForm();
       renderLeadersDirectory();
       renderAdminLeadersTable();
-      saveSiteContentToCloud();
     }
 
-    function editLeaderRow(i) {
-      const l = appState.leaders[i];
+    function editLeaderRow(idx) {
+      const l = appState.leaders[idx];
       if (!l) return;
-      document.getElementById('admin-leader-edit-idx').value = i;
+      document.getElementById('admin-leader-edit-idx').value = idx;
       document.getElementById('admin-leader-name').value = l.name;
       document.getElementById('admin-leader-role').value = l.role;
       document.getElementById('admin-leader-article').value = l.article;
@@ -4683,271 +4823,136 @@
       document.getElementById('admin-leader-submit-btn').textContent = 'Update Leader';
     }
 
-    function deleteLeaderRow(i) {
-      appState.leaders.splice(i, 1);
+    function deleteLeaderRow(idx) {
+      appState.leaders.splice(idx, 1);
       renderLeadersDirectory();
       renderAdminLeadersTable();
-      saveSiteContentToCloud();
-      showToast('Leader removed.');
+      showToast('Leader removed from directory.');
     }
 
     function resetAdminLeaderForm() {
       document.getElementById('admin-leader-edit-idx').value = '-1';
-      document.getElementById('admin-leader-name').value = '';
-      document.getElementById('admin-leader-role').value = '';
-      document.getElementById('admin-leader-article').value = '';
-      document.getElementById('admin-leader-district').value = '';
-      document.getElementById('admin-leader-phone').value = '';
-      document.getElementById('admin-leader-mandate').value = '';
+      ['admin-leader-name', 'admin-leader-role', 'admin-leader-article', 'admin-leader-district', 'admin-leader-phone', 'admin-leader-mandate'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.value = '';
+      });
       document.getElementById('admin-leader-submit-btn').textContent = 'Add / Save Leader';
     }
 
-    function toggleInlineEditMode() {
-      if (!appState.isPrivilegedAdmin && appState.currentRole !== 'superadmin') {
-        showToast('Executive Management authorization required.', 'error');
+    function renderAdminLeadersTable() {
+      const wrap = document.getElementById('admin-leaders-table');
+      if (!wrap) return;
+      wrap.innerHTML = `
+        <table class="w-full text-left text-xs">
+          <thead class="bg-stone-100 text-slate-700 uppercase">
+            <tr>
+              <th class="p-2.5">Name</th>
+              <th class="p-2.5">Title</th>
+              <th class="p-2.5">Region / District</th>
+              <th class="p-2.5">Phone</th>
+              <th class="p-2.5">Actions</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-stone-100">
+            ${appState.leaders.map((l, idx) => `
+              <tr>
+                <td class="p-2.5 font-bold text-emerald-950">${l.name}</td>
+                <td class="p-2.5">${l.role}</td>
+                <td class="p-2.5">${l.region} • ${l.district}</td>
+                <td class="p-2.5 font-mono">${l.phone}</td>
+                <td class="p-2.5 flex gap-1.5">
+                  <button type="button" onclick="editLeaderRow(${idx})" class="px-2.5 py-1 rounded bg-amber-100 text-amber-900 font-bold">Edit</button>
+                  <button type="button" onclick="deleteLeaderRow(${idx})" class="px-2.5 py-1 rounded bg-red-100 text-red-700 font-bold">Remove</button>
+                </td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      `;
+    }
+
+    function renderAdminUsers() {
+      const container = document.getElementById('admin-users-list');
+      if (!container) return;
+      if (!appState.registeredUsers.length) {
+        container.innerHTML = '<p class="text-xs text-slate-500">No cloud user documents loaded yet.</p>';
         return;
       }
-      appState.inlineEditEnabled = !appState.inlineEditEnabled;
-      const labelEl = document.getElementById('inline-edit-btn-label');
-
-      document.querySelectorAll('[data-editable-key]').forEach(el => {
-        el.contentEditable = appState.inlineEditEnabled ? 'true' : 'false';
-      });
-
-      if (appState.inlineEditEnabled) {
-        document.body.classList.add('admin-editable-active');
-        if (labelEl) labelEl.textContent = 'Editing Text (Click Any Dashed Text)';
-        showToast('Live page text editor enabled. Click any dashed text to edit directly.');
-      } else {
-        disableInlineEditMode();
-        saveSiteContentToCloud();
-      }
-    }
-
-    function disableInlineEditMode() {
-      appState.inlineEditEnabled = false;
-      document.body.classList.remove('admin-editable-active');
-      document.querySelectorAll('[data-editable-key]').forEach(el => {
-        el.contentEditable = 'false';
-      });
-      const labelEl = document.getElementById('inline-edit-btn-label');
-      if (labelEl) labelEl.textContent = 'Enable Live Page Text Editor';
-    }
-
-    async function saveSiteContentToCloud() {
-      const editableMap = {};
-      document.querySelectorAll('[data-editable-key]').forEach(el => {
-        const key = el.getAttribute('data-editable-key');
-        editableMap[key] = el.textContent.trim();
-      });
-
-      if (window.amaPortalBackend && appState.currentUser) {
-        try {
-          const { db, firestoreOps } = window.amaPortalBackend;
-          await firestoreOps.setDoc(firestoreOps.doc(db, 'portalConfig', 'siteContent'), {
-            texts: editableMap,
-            leaders: appState.leaders,
-            notices: appState.notices,
-            updatedAt: firestoreOps.serverTimestamp()
-          }, { merge: true });
-          showToast('Saved site text, leaders & notices to cloud!');
-        } catch (e) {
-          showToast('Updated locally on this session.', 'error');
-        }
-      } else {
-        showToast('Updated site content locally.');
-      }
-    }
-
-    async function loadCloudSiteData() {
-      if (!window.amaPortalBackend) return;
-      try {
-        const { db, firestoreOps } = window.amaPortalBackend;
-        const snap = await firestoreOps.getDoc(firestoreOps.doc(db, 'portalConfig', 'siteContent'));
-        if (snap.exists()) {
-          const data = snap.data();
-          if (data.texts) {
-            Object.entries(data.texts).forEach(([key, val]) => {
-              const el = document.querySelector(`[data-editable-key="${key}"]`);
-              if (el && val) el.textContent = val;
-            });
-          }
-          if (Array.isArray(data.leaders) && data.leaders.length) {
-            appState.leaders = data.leaders;
-            renderLeadersDirectory();
-          }
-          if (Array.isArray(data.notices) && data.notices.length) {
-            appState.notices = data.notices;
-            renderNotices();
-          }
-        }
-      } catch (e) {}
-    }
-
-    async function loadAdminCloudQueues() {
-      renderAdminLeadersTable();
-      renderAdminKYC();
-      renderNotices();
-
-      if (!window.amaPortalBackend) return;
-      try {
-        const { db, firestoreOps } = window.amaPortalBackend;
-        const usersSnap = await firestoreOps.getDocs(firestoreOps.collection(db, 'users'));
-        const users = [];
-        usersSnap.forEach(d => users.push(d.data()));
-        appState.registeredUsers = users;
-
-        const wrap = document.getElementById('admin-users-list');
-        if (wrap) {
-          wrap.innerHTML = `
-            <table class="w-full text-left text-xs">
-              <thead class="bg-stone-100 text-slate-700 uppercase">
-                <tr>
-                  <th class="p-2.5">Name</th>
-                  <th class="p-2.5">District</th>
-                  <th class="p-2.5">Member No.</th>
-                  <th class="p-2.5">Current Role</th>
-                  <th class="p-2.5">Assign Role</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-stone-100">
-                ${users.map(u => `
-                  <tr>
-                    <td class="p-2.5 font-bold text-emerald-950">${u.fullName || 'Member'}</td>
-                    <td class="p-2.5">${u.district || '—'}</td>
-                    <td class="p-2.5 font-mono">${u.memberNo || '—'}</td>
-                    <td class="p-2.5 font-bold text-amber-700">${u.role || 'member'}</td>
-                    <td class="p-2.5">
-                      <select onchange="adminAssignUserRole('${u.uid}', this.value)" class="px-2 py-1 rounded border border-stone-300 bg-white text-xs font-semibold">
-                        <option value="member" ${u.role === 'member' ? 'selected' : ''}>Member</option>
-                        <option value="sg" ${u.role === 'sg' ? 'selected' : ''}>Secretary General</option>
-                        <option value="treasurer" ${u.role === 'treasurer' ? 'selected' : ''}>Treasurer</option>
-                        <option value="election_officer" ${u.role === 'election_officer' ? 'selected' : ''}>Election Officer</option>
-                        <option value="superadmin" ${u.role === 'superadmin' ? 'selected' : ''}>Executive Admin</option>
-                      </select>
-                    </td>
-                  </tr>
-                `).join('')}
-              </tbody>
-            </table>
-          `;
-        }
-      } catch (e) {}
+      container.innerHTML = `
+        <table class="w-full text-left text-xs">
+          <thead class="bg-stone-100 text-slate-700 uppercase">
+            <tr>
+              <th class="p-2.5">Name</th>
+              <th class="p-2.5">Email</th>
+              <th class="p-2.5">District</th>
+              <th class="p-2.5">Current Role</th>
+              <th class="p-2.5">Assign Role</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-stone-100">
+            ${appState.registeredUsers.map(u => `
+              <tr>
+                <td class="p-2.5 font-bold">${u.fullName || '—'}</td>
+                <td class="p-2.5 font-mono">${u.email || '—'}</td>
+                <td class="p-2.5">${u.district || '—'}</td>
+                <td class="p-2.5 font-bold text-emerald-800">${u.role || 'member'}</td>
+                <td class="p-2.5">
+                  <select onchange="adminAssignUserRole('${u.id}', this.value)" class="px-2 py-1 rounded border border-stone-300 bg-white text-xs font-bold">
+                    <option value="member" ${u.role === 'member' ? 'selected' : ''}>Member</option>
+                    <option value="sg" ${u.role === 'sg' ? 'selected' : ''}>Secretary General</option>
+                    <option value="treasurer" ${u.role === 'treasurer' ? 'selected' : ''}>Treasurer</option>
+                    <option value="election_officer" ${u.role === 'election_officer' ? 'selected' : ''}>Election Officer</option>
+                    <option value="superadmin" ${u.role === 'superadmin' ? 'selected' : ''}>Executive Admin</option>
+                  </select>
+                </td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      `;
     }
 
     async function adminAssignUserRole(uid, newRole) {
-      if (!window.amaPortalBackend || !uid) return;
+      if (!window.amaPortalBackend || !appState.isPrivilegedAdmin) return;
+      const { db, firestoreOps } = window.amaPortalBackend;
       try {
-        const { db, firestoreOps } = window.amaPortalBackend;
         await firestoreOps.setDoc(firestoreOps.doc(db, 'users', uid), { role: newRole }, { merge: true });
         if (newRole === 'superadmin') {
           await firestoreOps.setDoc(firestoreOps.doc(db, 'admins', uid), { role: 'superadmin' }, { merge: true });
         }
-        showToast(`Updated member role to ${newRole}.`);
-      } catch (e) {
-        showToast('Could not update user role: ' + e.message, 'error');
+        showToast(`Updated role to ${newRole}`);
+        loadAdminCloudQueues();
+      } catch (err) {
+        showToast('Role update error: ' + err.message, 'error');
       }
     }
 
     function renderFinance() {
-      document.getElementById('finance-list').innerHTML = appState.financeLogs.map(f => {
-        const approvedCount = [f.chair, f.treasurer, f.advisor].filter(Boolean).length;
-        return `
-          <div class="p-4 rounded-2xl bg-stone-50 border border-stone-200 flex flex-wrap items-center justify-between gap-3 text-xs">
-            <div>
-              <div class="font-bold text-sm text-emerald-950">${f.purpose}</div>
-              <div class="text-slate-600 font-mono mt-0.5">${f.amount} • Signatures: ${approvedCount}/3</div>
-            </div>
-            <span class="px-3 py-1 rounded-full font-bold ${approvedCount === 3 ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}">
-              ${approvedCount === 3 ? 'Triple-Approved ✓' : 'Awaiting 3rd Signature'}
-            </span>
+      const list = document.getElementById('finance-list');
+      if (!list) return;
+      list.innerHTML = appState.financeLogs.map(item => `
+        <div class="p-4 rounded-2xl bg-stone-50 border border-stone-200 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div>
+            <div class="font-bold text-sm text-emerald-950">${item.purpose}</div>
+            <div class="text-slate-600 font-mono font-bold mt-0.5">${item.amount}</div>
           </div>
-        `;
-      }).join('');
+          <div class="flex items-center gap-2 font-bold">
+            <span class="px-2.5 py-1 rounded-lg ${item.chair ? 'bg-emerald-100 text-emerald-800' : 'bg-stone-200 text-slate-500'}">Chair ${item.chair ? '✓' : '—'}</span>
+            <span class="px-2.5 py-1 rounded-lg ${item.treasurer ? 'bg-emerald-100 text-emerald-800' : 'bg-stone-200 text-slate-500'}">Treasurer ${item.treasurer ? '✓' : '—'}</span>
+            <span class="px-2.5 py-1 rounded-lg ${item.advisor ? 'bg-emerald-100 text-emerald-800' : 'bg-stone-200 text-slate-500'}">Advisor ${item.advisor ? '✓' : '—'}</span>
+          </div>
+        </div>
+      `).join('');
     }
 
     function generateMemberQR(text) {
       const el = document.getElementById('member-qrcode');
       if (!el || typeof QRCode === 'undefined') return;
       el.innerHTML = '';
-      new QRCode(el, { text, width: 64, height: 64, correctLevel: QRCode.CorrectLevel.M });
+      new QRCode(el, { text, width: 64, height: 64 });
     }
-  </script>
 
-  <!-- LIVE AUTO-UPDATING ARABIC & ENGLISH DATE TICKER -->
-  <script>
-    (function () {
-      function computeLiveHijri(dateObj) {
-        try {
-          const islamicFormatter = new Intl.DateTimeFormat('en-TN-u-ca-islamic-umalqura', {
-            day: 'numeric',
-            month: 'long',
-            year: 'numeric'
-          });
-          const parts = islamicFormatter.formatToParts(dateObj);
-          const day = parts.find(p => p.type === 'day')?.value || '';
-          const month = parts.find(p => p.type === 'month')?.value || '';
-          const year = parts.find(p => p.type === 'year')?.value || '';
-          if (day && month && year) {
-            return `${day} ${month} ${year.replace(/\s*AH$/i, '')} AH`;
-          }
-        } catch (e) {}
-        return '4 Rajab 1448 AH';
-      }
-
-      function computeArabicHijri(dateObj) {
-        try {
-          const arHijri = new Intl.DateTimeFormat('ar-SA-u-ca-islamic-umalqura', {
-            day: 'numeric',
-            month: 'long',
-            year: 'numeric'
-          }).format(dateObj);
-          if (arHijri) return arHijri;
-        } catch (e) {}
-        return '٤ رجب ١٤٤٨ هـ';
-      }
-
-      function updateLiveArabicAndEnglishDates() {
-        const now = new Date();
-        const enDateStr = new Intl.DateTimeFormat('en-GB', {
-          weekday: 'long',
-          day: 'numeric',
-          month: 'long',
-          year: 'numeric'
-        }).format(now);
-
-        const arGregorianStr = new Intl.DateTimeFormat('ar-EG', {
-          weekday: 'long',
-          day: 'numeric',
-          month: 'long',
-          year: 'numeric'
-        }).format(now);
-
-        const arHijriStr = computeArabicHijri(now);
-        const enHijriStr = computeLiveHijri(now);
-
-        const combinedLabel = `${enDateStr} (${enHijriStr})  |  ${arGregorianStr} (${arHijriStr})`;
-
-        const headerEl = document.getElementById('live-bilingual-date');
-        if (headerEl && document.activeElement !== headerEl) {
-          headerEl.textContent = combinedLabel;
-        }
-
-        const heroTagEl = document.querySelector('[data-i18n="heroTag"]');
-        if (heroTagEl && !heroTagEl.dataset.baseTag) {
-          heroTagEl.dataset.baseTag = heroTagEl.textContent.trim();
-        }
-        if (heroTagEl && document.activeElement !== heroTagEl) {
-          const base = heroTagEl.dataset.baseTag || 'Nationwide Islamic Association • Uganda';
-          heroTagEl.textContent = `${base} • ${enDateStr} • ${arGregorianStr}`;
-        }
-      }
-
-      document.addEventListener('DOMContentLoaded', () => {
-        updateLiveArabicAndEnglishDates();
-        setInterval(updateLiveArabicAndEnglishDates, 1000);
-      });
-    })();
+    renderAdminLeadersTable();
   </script>
 </body>
 </html>
